@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "deskpilot"
+version = "0.1.0"
+description = "Open-source AI agent that sees your Mac screen and uses the mouse and keyboard for you. Works with Claude or OpenAI."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Vignesh Nagarajan" }]
+requires-python = ">=3.10"
+keywords = ["ai-agent", "computer-use", "claude", "openai", "macos", "automation", "llm"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+  "anthropic>=2.23",
+  "openai>=3.74",
+  "mss>=9.0",
+  "pillow>=10.0",
+  "pyautogui>=0.9.54",
+  "pyperclip>=1.8",
+  "python-dotenv>=1.0",
+  "rich>=13.0",
+  "pyobjc-framework-Quartz>=10.0; sys_platform == 'darwin'",
+  "pyobjc-framework-ApplicationServices>=10.0; sys_platform == 'darwin'",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+deskpilot = "deskpilot.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/vigneshn-codes/deskpilot"
+Issues = "https://github.com/vigneshn-codes/deskpilot/issues"
+
+[tool.setuptools.packages.find]
+include = ["deskpilot*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B"]
+ignore = ["E501"]
