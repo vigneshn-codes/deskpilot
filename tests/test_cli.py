@@ -48,3 +48,11 @@ def test_dry_run_end_to_end_with_fake_desktop(monkeypatch, tmp_path):
     monkeypatch.setattr(cli.sys, "platform", "linux")
     assert cli.main(["run", "click something", "--dry-run"]) == 0
     assert list(tmp_path.glob("*/report.html"))
+
+
+def test_doctor_accepts_provider_and_model(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(cli, "load_dotenv_if_present", lambda: None)
+    monkeypatch.setattr(cli, "cmd_doctor", lambda s: seen.update(provider=s.provider, model=s.model) or 0)
+    assert cli.main(["doctor", "--provider", "ollama", "--model", "qwen3-vl:8b"]) == 0
+    assert seen == {"provider": "ollama", "model": "qwen3-vl:8b"}

@@ -60,7 +60,9 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--instructions", help="extra instructions appended to the system prompt")
     r.add_argument("--countdown", type=int, default=3, help="seconds before the agent takes control")
 
-    sub.add_parser("doctor", help="check permissions, packages and API keys")
+    d = sub.add_parser("doctor", help="check permissions, packages and API keys")
+    d.add_argument("--provider", choices=list(PROVIDERS), help="provider to check (default: from .env)")
+    d.add_argument("--model", help="model to check, e.g. gemma4:e4b")
     return p
 
 
@@ -190,6 +192,10 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     settings = Settings()
     if args.command == "doctor":
+        if args.provider:
+            settings.provider = args.provider
+        if args.model:
+            settings.model = args.model
         return cmd_doctor(settings)
     return cmd_run(args, settings)
 
