@@ -21,7 +21,7 @@ from .actions import ActionResult
 from .agent import Agent, Hooks
 from .config import Settings, load_dotenv_if_present
 from .desktop import Executor, create_desktop
-from .providers import create_provider
+from .providers import PROVIDERS, create_provider
 from .recorder import Recorder
 from .safety import ConfirmMode, SafetyPolicy
 
@@ -47,8 +47,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     r = sub.add_parser("run", help="run a task (default command)")
     r.add_argument("task", nargs="?", help="what you want done, in plain English")
-    r.add_argument("--provider", choices=["anthropic", "openai"], help="LLM provider (default: anthropic)")
-    r.add_argument("--model", help="model id, e.g. claude-opus-5-5 or gpt-6.2-sol")
+    r.add_argument("--provider", choices=list(PROVIDERS),
+                   help="anthropic (default) | openai | ollama (local, free) | gemini | openrouter")
+    r.add_argument("--model", help="model id, e.g. claude-opus-5-5, gpt-6.2-sol, gemma4:e4b")
     r.add_argument("--max-steps", type=int, help="maximum model turns (default 40)")
     r.add_argument("--confirm", choices=[m.value for m in ConfirmMode],
                    help="risky (default): approve risky actions; always: approve every action; "
@@ -102,7 +103,8 @@ def cmd_run(args: argparse.Namespace, settings: Settings) -> int:
         return 2
 
     desktop_kind = "fake" if args.dry_run and sys.platform != "darwin" else "auto"
-    desktop_kwargs = dict(max_width=settings.max_width, max_height=settings.max_height)
+    max_w, max_h = settings.screen_limits()
+    desktop_kwargs = dict(max_width=max_w, max_height=max_h)
     if desktop_kind != "fake" and sys.platform == "darwin":
         desktop_kwargs["scroll_multiplier"] = settings.scroll_multiplier
     try:
@@ -116,12 +118,28 @@ def cmd_run(args: argparse.Namespace, settings: Settings) -> int:
 
     executor = Executor(desktop, dry_run=args.dry_run)
     g = executor.geometry
-    provider_kwargs = {}
+    provider_kwargs: dict = {"keep_images": settings.images_to_keep()}
     if settings.provider == "anthropic":
-        provider_kwargs = dict(tool_version=settings.claude_tool_version, keep_images=settings.keep_images)
-    elif settings.openai_reasoning_effort:
-        provider_kwargs = dict(reasoning_effort=settings.openai_reasoning_effort)
-    provider = create_provider(settings.provider, geometry=g, model=settings.model, **provider_kwargs)
+        provider_kwargs["tool_version"] = settings.claude_tool_version
+    elif settings.provider == "openai" and settings.openai_reasoning_effort:
+        provider_kwargs["reasoning_effort"] = settings.openai_reasoning_effort
+    elif settings.is_chat:
+        provider_kwargs.update(coords=settings.coords, num_ctx=settings.num_ctx, think=settings.think)
+        base = settings.ollama_host if settings.provider == "ollama" else settings.base_url
+        if base:
+            provider_kwargs["base_url"] = base
+    try:
+        provider = create_provider(settings.provider, geometry=g, model=settings.model, **provider_kwargs)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/]")
+        return 2
+    if settings.provider == "ollama":
+        from .providers.chat_provider import check_ollama
+
+        ok, detail = check_ollama(provider.base_url, provider.model)
+        if not ok:
+            console.print(f"[red]Ollama: {detail}[/]")
+            return 2
 
     hooks = Hooks(
         on_model_text=lambda step, text: console.print(f"\n[magenta]Model[/] {text}"),

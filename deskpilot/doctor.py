@@ -57,9 +57,17 @@ def run_checks(settings: Settings) -> list[Check]:
         except Exception as exc:  # e.g. pyautogui without a display on Linux
             checks.append(Check(f"package {mod}", is_mac is False and mod == "pyautogui",
                                 f"installed but could not load here ({exc.__class__.__name__})"))
+    checks.append(Check("Provider", True, settings.provider))
     key = settings.api_key_env()
-    checks.append(Check(f"{key}", settings.has_api_key(),
-                        "set" if settings.has_api_key() else f"not set - add {key}=... to .env"))
+    if key:
+        checks.append(Check(f"{key}", settings.has_api_key(),
+                            "set" if settings.has_api_key() else f"not set - add {key}=... to .env"))
+    if settings.provider == "ollama":
+        from .providers.chat_provider import PRESETS, check_ollama
+
+        model = settings.model or PRESETS["ollama"]["model"]
+        ok, detail = check_ollama(settings.ollama_host, model)
+        checks.append(Check("Ollama", ok, detail))
     if is_mac:
         ok, detail = _screen_recording_ok()
         checks.append(Check("Screen Recording permission", ok, detail))
@@ -68,7 +76,7 @@ def run_checks(settings: Settings) -> list[Check]:
         try:
             from .desktop.macos import MacDesktop
 
-            g = MacDesktop(settings.max_width, settings.max_height).geometry
+            g = MacDesktop(*settings.screen_limits()).geometry
             checks.append(Check("Display", True,
                                 f"{g.physical_w}x{g.physical_h} px, {g.logical_w}x{g.logical_h} pt, "
                                 f"model sees {g.model_w}x{g.model_h}"))

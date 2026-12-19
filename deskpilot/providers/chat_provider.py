@@ -1,0 +1,403 @@
+"""Vision + function-calling provider for models WITHOUT a native computer-use tool.
+
+Works with:
+* Ollama (local, free, private) via its native ``/api/chat`` endpoint
+* Any OpenAI-compatible Chat Completions endpoint - e.g. Google Gemini's free
+  tier or OpenRouter - via the ``openai`` SDK with a custom ``base_url``.
+
+The model gets plain function tools (click, type_text, press_keys, scroll, ...)
+plus the latest screenshot as an image. Small local models are less precise
+than dedicated computer-use models, so this provider is built to be forgiving:
+it accepts numbers as strings, recovers tool calls written as JSON text, and
+keeps only the newest screenshot(s) in context so each step stays fast.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import urllib.error
+import urllib.request
+from typing import Any, Optional
+
+from ..actions import Action, Kind
+from ..desktop.keys import parse_combo, parse_modifiers
+from ..desktop.scaling import ScreenGeometry
+from .base import ASK_USER_DESCRIPTION, PendingCall, Provider, Turn
+
+GRID = 1000  # "norm1000": coordinates on a 0-1000 grid, the convention Gemini/Gemma/Qwen-VL use
+REMOVED_IMAGE_NOTE = "[older screenshot removed to save tokens]"
+
+PRESETS: dict[str, dict[str, Any]] = {
+    "ollama": {"backend": "ollama", "model": "gemma4:e4b", "base_url": "http://localhost:11434",
+               "key_env": None},
+    "gemini": {"backend": "openai", "model": "gemini-3.8-flash",
+               "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+               "key_env": "GEMINI_API_KEY"},
+    "openrouter": {"backend": "openai", "model": "google/gemma-4-31b-it:free",
+                   "base_url": "https://openrouter.ai/api/v1", "key_env": "OPENROUTER_API_KEY"},
+}
+
+
+def _coord_doc(mode: str, w: int, h: int) -> str:
+    if mode == "pixels":
+        return f"Pixel coordinate in the screenshot ({w}x{h}); (0,0) is the top-left corner."
+    return (f"Position on a 0-{GRID} grid over the screenshot: x=0 is the left edge, x={GRID} the right edge, "
+            f"y=0 the top edge, y={GRID} the bottom edge.")
+
+
+def build_tools(coords: str, w: int, h: int) -> list[dict[str, Any]]:
+    cx = {"type": "integer", "description": _coord_doc(coords, w, h)}
+    cy = {"type": "integer", "description": "Vertical position, same scale as x."}
+
+    def fn(name: str, desc: str, props: dict[str, Any], required: list[str]) -> dict[str, Any]:
+        return {"type": "function", "function": {"name": name, "description": desc, "parameters": {
+            "type": "object", "properties": props, "required": required}}}
+
+    return [
+        fn("click", "Click at a position on the screen.", {
+            "x": cx, "y": cy,
+            "button": {"type": "string", "enum": ["left", "right", "middle"], "description": "Default left."},
+            "clicks": {"type": "integer", "description": "1 = single, 2 = double, 3 = triple click. Default 1."},
+            "modifiers": {"type": "string", "description": "Keys held while clicking, e.g. 'cmd' or 'shift'. Optional."},
+        }, ["x", "y"]),
+        fn("type_text", "Type text into the focused field. Click the field first if it is not focused.", {
+            "text": {"type": "string"}}, ["text"]),
+        fn("press_keys", "Press a key or shortcut, e.g. 'enter', 'esc', 'tab', 'cmd+space', 'cmd+t', 'cmd+shift+4'.", {
+            "keys": {"type": "string"},
+            "repeat": {"type": "integer", "description": "How many times to press. Default 1."}}, ["keys"]),
+        fn("scroll", "Scroll with the mouse over a position.", {
+            "x": cx, "y": cy,
+            "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+            "amount": {"type": "integer", "description": "Scroll steps, default 5."}}, ["x", "y", "direction"]),
+        fn("drag", "Drag with the left mouse button from one position to another.", {
+            "from_x": cx, "from_y": cy, "to_x": cx, "to_y": cy}, ["from_x", "from_y", "to_x", "to_y"]),
+        fn("move_mouse", "Move the mouse pointer (e.g. to reveal a hover menu).", {"x": cx, "y": cy}, ["x", "y"]),
+        fn("wait", "Wait for the screen to finish loading.", {
+            "seconds": {"type": "number", "description": "1-10 seconds, default 2."}}, []),
+        fn("ask_user", ASK_USER_DESCRIPTION, {"question": {"type": "string"}}, ["question"]),
+        fn("finish", "Call this when the task is complete (or impossible) with a short summary for the user.", {
+            "summary": {"type": "string"}}, ["summary"]),
+    ]
+
+
+TOOL_GUIDE = """
+## Tools and coordinates
+- You control the computer ONLY by calling tools. Call exactly one tool per reply.
+- After every action you receive a new screenshot. Look at it before choosing the next action.
+- {coord_rule}
+- Aim for the CENTER of the button, field or icon you want.
+- When the task is done, call finish with a short summary. Do not stop without calling finish.
+"""
+
+NUDGE = ("Do not describe the action - perform it by calling one of the tools now. "
+         "If the task is already complete, call finish with a summary.")
+
+
+class ChatToolProvider(Provider):
+    """Screenshot + function tools over Ollama or an OpenAI-compatible API."""
+
+    def __init__(self, geometry: ScreenGeometry, *, preset: str = "ollama", model: Optional[str] = None,
+                 base_url: Optional[str] = None, api_key: Optional[str] = None, coords: str = "norm1000",
+                 keep_images: int = 1, num_ctx: int = 16384, think: bool = False, temperature: float = 0.1,
+                 timeout: float = 300.0, max_nudges: int = 1, client: Any = None, http_post: Any = None):
+        if preset not in PRESETS:
+            raise ValueError(f"unknown preset {preset!r}; choose from {', '.join(PRESETS)}")
+        if coords not in ("norm1000", "pixels"):
+            raise ValueError("coords must be 'norm1000' or 'pixels'")
+        cfg = PRESETS[preset]
+        self.name = preset
+        self.backend = cfg["backend"]
+        self.model = model or cfg["model"]
+        self.base_url = (base_url or cfg["base_url"]).rstrip("/")
+        self.geometry = geometry
+        self.coords = coords
+        self.keep_images = max(1, keep_images)
+        self.num_ctx = num_ctx
+        self.think = think
+        self.temperature = temperature
+        self.timeout = timeout
+        self.max_nudges = max(0, max_nudges)
+        self._http_post = http_post or self._urllib_post
+        self.client = client
+        if self.backend == "openai" and client is None:
+            import os
+
+            import openai
+
+            key = api_key or (os.environ.get(cfg["key_env"]) if cfg["key_env"] else None)
+            if not key:
+                raise ValueError(f"{cfg['key_env']} is not set")
+            self.client = openai.OpenAI(api_key=key, base_url=self.base_url + "/")
+        self.tools = build_tools(coords, geometry.model_w, geometry.model_h)
+        # History in a neutral (OpenAI chat) shape; images stored separately as raw PNG bytes.
+        self.messages: list[dict[str, Any]] = []
+        self._call_seq = 0
+        self._finished_summary: Optional[str] = None
+
+    # ------------------------------------------------------------------ setup
+    def start(self, task, system_prompt, screenshot_png):
+        g = self.geometry
+        rule = ("Coordinates are on a 0-1000 grid: (0,0) top-left, (1000,1000) bottom-right, (500,500) the center "
+                "of the screen." if self.coords == "norm1000"
+                else f"Coordinates are pixels of the {g.model_w}x{g.model_h} screenshot.")
+        self.messages = [
+            {"role": "system", "content": system_prompt + TOOL_GUIDE.format(coord_rule=rule)},
+            {"role": "user", "content": f"Task: {task}\n\nHere is the current screen.", "image": screenshot_png},
+        ]
+        self._finished_summary = None
+
+    # ------------------------------------------------------------- coordinate
+    def _to_model(self, x: Any, y: Any) -> tuple[int, int]:
+        fx, fy = float(x), float(y)
+        g = self.geometry
+        if self.coords == "norm1000":
+            fx, fy = fx * g.model_w / GRID, fy * g.model_h / GRID
+        return g.clamp_model(round(fx), round(fy))
+
+    # ---------------------------------------------------------------- parsing
+    def parse_call(self, name: str, args: dict[str, Any]) -> Action:
+        name = (name or "").strip()
+        if name == "click":
+            x, y = self._to_model(args["x"], args["y"])
+            button = str(args.get("button") or "left").lower()
+            if button not in ("left", "right", "middle"):
+                button = "left"
+            clicks = int(args.get("clicks") or 1)
+            return Action(Kind.CLICK, x=x, y=y, button=button, clicks=min(max(clicks, 1), 3),
+                          modifiers=parse_modifiers(args.get("modifiers") or None))
+        if name == "type_text":
+            text = args.get("text")
+            if not isinstance(text, str) or not text:
+                raise ValueError("type_text needs non-empty text")
+            return Action(Kind.TYPE, text=text)
+        if name == "press_keys":
+            return Action(Kind.KEY, keys=parse_combo(str(args.get("keys", ""))),
+                          repeat=int(args.get("repeat") or 1))
+        if name == "scroll":
+            x, y = self._to_model(args["x"], args["y"])
+            amount = int(args.get("amount") or 5)
+            direction = str(args.get("direction", "down")).lower()
+            dx = {"left": -amount, "right": amount}.get(direction, 0)
+            dy = {"up": -amount, "down": amount}.get(direction, 0)
+            if not dx and not dy:
+                raise ValueError(f"bad scroll direction: {direction}")
+            return Action(Kind.SCROLL, x=x, y=y, scroll_dx=dx, scroll_dy=dy)
+        if name == "drag":
+            return Action(Kind.DRAG, path=[self._to_model(args["from_x"], args["from_y"]),
+                                           self._to_model(args["to_x"], args["to_y"])])
+        if name == "move_mouse":
+            x, y = self._to_model(args["x"], args["y"])
+            return Action(Kind.MOUSE_MOVE, x=x, y=y)
+        if name == "wait":
+            return Action(Kind.WAIT, duration=min(max(float(args.get("seconds") or 2), 0.5), 10.0))
+        if name == "ask_user":
+            return Action(Kind.ASK_USER, text=str(args.get("question", "")))
+        raise ValueError(f"unknown tool: {name}")
+
+    # ------------------------------------------------------------------ turns
+    def next_turn(self) -> Turn:
+        self._prune_images()
+        tin = tout = 0
+        for attempt in range(self.max_nudges + 1):
+            if self.backend == "ollama":
+                text, raw_calls, i, o = self._chat_ollama()
+            else:
+                text, raw_calls, i, o = self._chat_openai()
+            tin, tout = tin + i, tout + o
+            if not raw_calls and text:
+                recovered = recover_tool_calls(text)
+                if recovered:
+                    raw_calls, text = recovered, ""
+            if raw_calls or attempt == self.max_nudges:
+                break
+            # Small models sometimes describe the next step instead of doing it. Nudge once.
+            self.messages.append({"role": "assistant", "content": text or ""})
+            self.messages.append({"role": "user", "content": NUDGE})
+
+        turn = Turn(input_tokens=tin, output_tokens=tout)
+        assistant: dict[str, Any] = {"role": "assistant", "content": text or ""}
+        stored_calls = []
+        summary: Optional[str] = None
+        for call in raw_calls:
+            name, args = call[0], call[1]
+            self._call_seq += 1
+            cid = (call[2] if len(call) > 2 and call[2] else None) or f"call_{self._call_seq}"
+            stored_calls.append({"id": cid, "name": name, "arguments": args})
+            if name == "finish":
+                summary = str(args.get("summary") or text or "Done.")
+                continue
+            try:
+                turn.calls.append(PendingCall(cid, self.parse_call(name, args), group=name))
+            except (KeyError, ValueError, TypeError) as exc:
+                missing = f"missing argument {exc}" if isinstance(exc, KeyError) else str(exc)
+                turn.calls.append(PendingCall(cid, None, parse_error=f"{name}: {missing}", group=name))
+        if stored_calls:
+            assistant["tool_calls"] = stored_calls
+        self.messages.append(assistant)
+
+        if summary is not None and not turn.calls:
+            turn.text = summary
+        elif summary is not None:
+            # finish mixed with actions: run the actions, ignore finish this round
+            self.messages[-1]["tool_calls"] = [c for c in stored_calls if c["name"] != "finish"]
+            turn.text = text
+        else:
+            turn.text = text
+        return turn
+
+    def submit(self, results, screenshot_png):
+        notes = []
+        for call, res in results:
+            content = res.text or ("OK" if res.ok else "error")
+            if not res.ok:
+                content = f"ERROR: {content}"
+            self.messages.append({"role": "tool", "tool_call_id": call.call_id, "name": call.group or "",
+                                  "content": content})
+            if not res.ok:
+                notes.append(content)
+        prompt = "Here is the screen after your action. What is the next single action?"
+        if notes:
+            prompt = "The last action had a problem: " + " | ".join(notes) + "\n" + prompt
+        self.messages.append({"role": "user", "content": prompt, "image": screenshot_png})
+
+    def _prune_images(self) -> None:
+        seen = 0
+        for msg in reversed(self.messages):
+            if msg.get("image") is not None:
+                seen += 1
+                if seen > self.keep_images:
+                    msg["image"] = None
+                    msg["content"] = f"{msg['content']}\n{REMOVED_IMAGE_NOTE}"
+
+    # --------------------------------------------------------------- backends
+    def ollama_payload(self) -> dict[str, Any]:
+        msgs = []
+        for m in self.messages:
+            out: dict[str, Any] = {"role": m["role"], "content": m.get("content") or ""}
+            if m.get("image") is not None:
+                out["images"] = [base64.b64encode(m["image"]).decode()]
+            if m.get("tool_calls"):
+                out["tool_calls"] = [{"function": {"name": c["name"], "arguments": c["arguments"]}}
+                                     for c in m["tool_calls"]]
+            if m["role"] == "tool":
+                out["tool_name"] = m.get("name", "")
+            msgs.append(out)
+        return {"model": self.model, "messages": msgs, "tools": self.tools, "stream": False,
+                "think": self.think, "keep_alive": "30m",
+                "options": {"num_ctx": self.num_ctx, "temperature": self.temperature}}
+
+    def _chat_ollama(self):
+        data = self._http_post(f"{self.base_url}/api/chat", self.ollama_payload())
+        msg = data.get("message") or {}
+        calls = []
+        for c in msg.get("tool_calls") or []:
+            f = c.get("function") or {}
+            args = f.get("arguments") or {}
+            if isinstance(args, str):
+                args = _loads_lenient(args) or {}
+            calls.append((f.get("name", ""), args))
+        return (msg.get("content") or "").strip(), calls, int(data.get("prompt_eval_count") or 0), \
+            int(data.get("eval_count") or 0)
+
+    def openai_messages(self) -> list[dict[str, Any]]:
+        msgs = []
+        for m in self.messages:
+            role = m["role"]
+            if role == "tool":
+                msgs.append({"role": "tool", "tool_call_id": m["tool_call_id"], "content": m["content"]})
+            elif role == "assistant":
+                out: dict[str, Any] = {"role": "assistant", "content": m.get("content") or ""}
+                if m.get("tool_calls"):
+                    out["tool_calls"] = [{"id": c["id"], "type": "function", "function": {
+                        "name": c["name"], "arguments": json.dumps(c["arguments"])}} for c in m["tool_calls"]]
+                msgs.append(out)
+            elif m.get("image") is not None:
+                url = "data:image/png;base64," + base64.b64encode(m["image"]).decode()
+                msgs.append({"role": role, "content": [{"type": "text", "text": m["content"]},
+                                                       {"type": "image_url", "image_url": {"url": url}}]})
+            else:
+                msgs.append({"role": role, "content": m["content"]})
+        return msgs
+
+    def _chat_openai(self):
+        resp = self.client.chat.completions.create(model=self.model, messages=self.openai_messages(),
+                                                   tools=self.tools, temperature=self.temperature)
+        msg = resp.choices[0].message
+        calls = []
+        for c in msg.tool_calls or []:
+            calls.append((c.function.name, _loads_lenient(c.function.arguments or "{}") or {}, c.id))
+        usage = getattr(resp, "usage", None)
+        return (msg.content or "").strip(), calls, int(getattr(usage, "prompt_tokens", 0) or 0), \
+            int(getattr(usage, "completion_tokens", 0) or 0)
+
+    def _urllib_post(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
+        req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode(errors="replace")[:500]
+            if exc.code == 404 and "not found" in body.lower():
+                raise RuntimeError(f"Ollama model '{self.model}' is not installed. Run: ollama pull {self.model}") from exc
+            raise RuntimeError(f"Ollama returned HTTP {exc.code}: {body}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"Cannot reach Ollama at {self.base_url}. Is it running? Start the Ollama app "
+                               f"or run: ollama serve  ({exc.reason})") from exc
+
+
+# ---------------------------------------------------------------- helpers
+def _loads_lenient(text: str) -> Optional[dict[str, Any]]:
+    try:
+        val = json.loads(text)
+        return val if isinstance(val, dict) else None
+    except (json.JSONDecodeError, TypeError):
+        return None
+
+
+_TOOL_NAMES = {"click", "type_text", "press_keys", "scroll", "drag", "move_mouse", "wait", "ask_user", "finish"}
+
+
+def recover_tool_calls(text: str) -> list[tuple[str, dict[str, Any]]]:
+    """Small models sometimes write the tool call as JSON text instead of calling it.
+
+    Accepts {"name": ..., "arguments": {...}} / {"tool": ..., "parameters": {...}},
+    optionally inside a ```json fence. Returns [] if nothing usable is found.
+    """
+    candidates = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.S)
+    if not candidates:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            candidates = [text[start:end + 1]]
+    out = []
+    for cand in candidates:
+        obj = _loads_lenient(cand)
+        if not obj:
+            continue
+        name = obj.get("name") or obj.get("tool") or obj.get("function")
+        args = obj.get("arguments") or obj.get("parameters") or obj.get("args") or {}
+        if isinstance(args, str):
+            args = _loads_lenient(args) or {}
+        if isinstance(name, str) and name in _TOOL_NAMES and isinstance(args, dict):
+            out.append((name, args))
+    return out[:1]
+
+
+def check_ollama(base_url: str = "http://localhost:11434", model: str = "gemma4:e4b",
+                 timeout: float = 5.0) -> tuple[bool, str]:
+    """Used by `deskpilot doctor`: is Ollama running and is the model pulled?"""
+    try:
+        with urllib.request.urlopen(f"{base_url.rstrip('/')}/api/tags", timeout=timeout) as r:
+            tags = json.loads(r.read().decode())
+    except Exception as exc:
+        return False, f"not reachable at {base_url} ({exc}) - open the Ollama app or run: ollama serve"
+    names = {m.get("name") for m in tags.get("models", [])} | {m.get("model") for m in tags.get("models", [])}
+    if model in names or f"{model}:latest" in names:
+        return True, f"running, {model} installed"
+    return False, f"running, but {model} is not installed - run: ollama pull {model}"
+
+
+__all__ = ["ChatToolProvider", "PRESETS", "build_tools", "check_ollama", "recover_tool_calls"]

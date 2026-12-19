@@ -29,7 +29,8 @@ your own key, your own machine, and code you can read.
 
 | | |
 |---|---|
-| 🔁 **Claude or OpenAI** | Uses each provider's native computer-use tool: Claude's `computer_toolset_20260801` (or older versions) and OpenAI's Responses API `computer` tool. Switch with `--provider`. |
+| 🔁 **5 providers** | **Claude** and **OpenAI** through their native computer-use tools (most accurate), plus **Ollama** (free, local, private), **Gemini** (free tier) and **OpenRouter** through vision + function calling. Switch with `--provider`. |
+| 🏠 **Runs 100% locally** | `--provider ollama` with `gemma4:e4b` needs no API key and no internet: screenshots never leave your Mac. |
 | 🎯 **Retina-correct clicks** | Maps between physical pixels, logical points and model pixels, the main reason other agents click in the wrong place on a Mac. |
 | 🛡️ **3 layers of safety** | The model must `ask_user` before irreversible steps. A deterministic policy blocks risky shortcuts (quit, Trash, log out) and dangerous shell text (`sudo`, `rm -rf`, `curl \| sh`). A **fail-safe** stops everything when you move the mouse into a screen corner. |
 | 🧑‍✈️ **Human in the loop** | `--confirm risky` (default), `always` (approve every action) or `never` (for VMs/sandboxes). Provider safety checks are shown to you before they're acknowledged. |
@@ -41,7 +42,7 @@ your own key, your own machine, and code you can read.
 
 ## 🚀 Quick start
 
-**Requirements:** macOS 13+ and Python 3.10+, plus an Anthropic or OpenAI API key.
+**Requirements:** macOS 13+ and Python 3.10+, plus **one** of: an Anthropic or OpenAI API key, a free Gemini API key, or [Ollama](https://ollama.com) for a fully local, free setup.
 
 ```bash
 git clone https://github.com/vigneshn-codes/deskpilot.git
@@ -80,6 +81,39 @@ deskpilot "Clean up my Downloads folder" --dry-run
 
 Run `deskpilot` with no arguments to be asked for a task interactively.
 
+### 🆓 Free and local with Ollama (no API key)
+
+```bash
+ollama pull gemma4:e4b                      # ~6.6 GB, fits a 16 GB Mac
+deskpilot "Open Notes and type hello world" --provider ollama
+```
+
+Or set `DESKPILOT_PROVIDER=ollama` in `.env`. Pick a model that fits your Mac's memory:
+
+| Mac memory | Fast | More accurate |
+|---|---|---|
+| 8 GB | `qwen3-vl:4b` | - |
+| 16 GB | `gemma4:e4b` *(default)* | `qwen3-vl:8b`, `gemma4:12b` |
+| 24 GB+ | `gemma4:26b` (MoE, 4B active) | `gemma4:26b` |
+
+```bash
+deskpilot "..." --provider ollama --model qwen3-vl:8b
+```
+
+To keep each step fast, local models get a smaller screenshot (1024×640), only the newest screenshot stays in context,
+and the model is kept loaded in memory between steps. Local models are less precise than Claude or OpenAI computer use,
+so they work best on simple tasks with large buttons. Keep tasks short and specific.
+
+### 🆓 Free cloud: Gemini or OpenRouter
+
+```bash
+# Free key, no card: https://aistudio.google.com/apikey
+GEMINI_API_KEY=... deskpilot "..." --provider gemini              # default model: gemini-3.8-flash
+OPENROUTER_API_KEY=... deskpilot "..." --provider openrouter --model <vision-model-id>:free
+```
+
+> Free tiers may use your prompts and screenshots to improve the provider's products. Close anything private first.
+
 > 🛑 **Emergency stop:** move the mouse into any corner of the screen, or press **Ctrl+C** in the terminal.
 
 ## 🧠 How it works
@@ -105,7 +139,8 @@ deskpilot/
 ├── actions.py             # provider-neutral Action / ActionResult
 ├── providers/
 │   ├── anthropic_provider.py   # Claude computer toolset + legacy versions, image pruning, caching
-│   └── openai_provider.py      # Responses API computer tool, batched actions, safety checks
+│   ├── openai_provider.py      # Responses API computer tool, batched actions, safety checks
+│   └── chat_provider.py        # Ollama / Gemini / OpenRouter: vision + function tools, JSON recovery
 ├── desktop/
 │   ├── scaling.py         # physical px ↔ logical pt ↔ model px
 │   ├── keys.py            # xdotool / OpenAI key names → macOS keys
@@ -129,14 +164,19 @@ Every option can be set in `.env` or overridden with a CLI flag.
 
 | Env var | Flag | Default | What it does |
 |---|---|---|---|
-| `DESKPILOT_PROVIDER` | `--provider` | `anthropic` | `anthropic` or `openai` |
-| `DESKPILOT_MODEL` | `--model` | `claude-sonnet-5-5` / `gpt-6.2-sol` | Model id |
+| `DESKPILOT_PROVIDER` | `--provider` | `anthropic` | `anthropic`, `openai`, `ollama`, `gemini`, `openrouter` |
+| `DESKPILOT_MODEL` | `--model` | per provider | e.g. `claude-sonnet-5-5`, `gpt-6.2-sol`, `gemma4:e4b`, `gemini-3.8-flash` |
+| `OLLAMA_HOST` | | `http://localhost:11434` | Where Ollama runs |
+| `DESKPILOT_COORDS` | | `norm1000` | Coordinate style for Ollama/Gemini/OpenRouter models: `norm1000` (0-1000 grid) or `pixels` |
+| `DESKPILOT_NUM_CTX` | | `16384` | Ollama context window |
+| `DESKPILOT_THINK` | | `false` | Let Ollama models "think" first (slower, sometimes smarter) |
+| `DESKPILOT_BASE_URL` | | | Custom OpenAI-compatible endpoint for `gemini` / `openrouter` |
 | `DESKPILOT_CONFIRM` | `--confirm` | `risky` | `risky`, `always`, `never` |
 | `DESKPILOT_MAX_STEPS` | `--max-steps` | `40` | Max model turns per task |
 | `DESKPILOT_CLAUDE_TOOL` | | `computer_toolset_20260801` | Use `computer_20251124` for older Claude models |
 | `DESKPILOT_OPENAI_REASONING` | | *(model default)* | `low`, `medium`, `high` |
-| `DESKPILOT_MAX_WIDTH` / `_HEIGHT` | | `1280` / `800` | Screenshot size sent to the model |
-| `DESKPILOT_KEEP_IMAGES` | | `3` | Screenshots kept in Claude's context |
+| `DESKPILOT_MAX_WIDTH` / `_HEIGHT` | | `1280`×`800` (`1024`×`640` for Ollama) | Screenshot size sent to the model |
+| `DESKPILOT_KEEP_IMAGES` | | `3` (`1` for Ollama/Gemini/OpenRouter) | Screenshots kept in context |
 | `DESKPILOT_SCROLL_MULTIPLIER` | | `3` | Wheel lines per scroll click |
 | `DESKPILOT_RECORD` | `--no-record` | `true` | Save screenshots and replay |
 | `DESKPILOT_RUNS_DIR` | | `runs` | Where replays are written |

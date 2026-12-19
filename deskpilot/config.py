@@ -6,38 +6,67 @@ import os
 from dataclasses import dataclass, field
 from typing import Optional
 
+LOCAL_PROVIDERS = {"ollama"}
+CHAT_PROVIDERS = {"ollama", "gemini", "openrouter"}
+KEY_ENVS = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY",
+            "gemini": "GEMINI_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
+
 
 def _env(name: str, default: Optional[str] = None) -> Optional[str]:
     value = os.environ.get(name)
     return value if value not in (None, "") else default
 
 
-def _env_int(name: str, default: int) -> int:
+def _env_int(name: str, default: Optional[int]) -> Optional[int]:
     value = _env(name)
     return int(value) if value is not None else default
 
 
 @dataclass
 class Settings:
-    provider: str = field(default_factory=lambda: _env("DESKPILOT_PROVIDER", "anthropic"))
+    provider: str = field(default_factory=lambda: _env("DESKPILOT_PROVIDER", "anthropic").lower())
     model: Optional[str] = field(default_factory=lambda: _env("DESKPILOT_MODEL"))
     claude_tool_version: str = field(default_factory=lambda: _env("DESKPILOT_CLAUDE_TOOL", "computer_toolset_20260801"))
     openai_reasoning_effort: Optional[str] = field(default_factory=lambda: _env("DESKPILOT_OPENAI_REASONING"))
     max_steps: int = field(default_factory=lambda: _env_int("DESKPILOT_MAX_STEPS", 40))
     confirm: str = field(default_factory=lambda: _env("DESKPILOT_CONFIRM", "risky"))
-    max_width: int = field(default_factory=lambda: _env_int("DESKPILOT_MAX_WIDTH", 1280))
-    max_height: int = field(default_factory=lambda: _env_int("DESKPILOT_MAX_HEIGHT", 800))
-    keep_images: int = field(default_factory=lambda: _env_int("DESKPILOT_KEEP_IMAGES", 3))
+    # None = pick a default per provider (smaller for local models = faster steps)
+    max_width: Optional[int] = field(default_factory=lambda: _env_int("DESKPILOT_MAX_WIDTH", None))
+    max_height: Optional[int] = field(default_factory=lambda: _env_int("DESKPILOT_MAX_HEIGHT", None))
+    keep_images: Optional[int] = field(default_factory=lambda: _env_int("DESKPILOT_KEEP_IMAGES", None))
     scroll_multiplier: int = field(default_factory=lambda: _env_int("DESKPILOT_SCROLL_MULTIPLIER", 3))
     runs_dir: str = field(default_factory=lambda: _env("DESKPILOT_RUNS_DIR", "runs"))
     record: bool = field(default_factory=lambda: _env("DESKPILOT_RECORD", "true").lower() != "false")
     instructions: Optional[str] = field(default_factory=lambda: _env("DESKPILOT_INSTRUCTIONS"))
+    # Ollama / OpenAI-compatible vision models
+    ollama_host: str = field(default_factory=lambda: _env("OLLAMA_HOST", "http://localhost:11434"))
+    base_url: Optional[str] = field(default_factory=lambda: _env("DESKPILOT_BASE_URL"))
+    coords: str = field(default_factory=lambda: _env("DESKPILOT_COORDS", "norm1000"))
+    num_ctx: int = field(default_factory=lambda: _env_int("DESKPILOT_NUM_CTX", 16384))
+    think: bool = field(default_factory=lambda: _env("DESKPILOT_THINK", "false").lower() == "true")
 
-    def api_key_env(self) -> str:
-        return "OPENAI_API_KEY" if self.provider == "openai" else "ANTHROPIC_API_KEY"
+    def api_key_env(self) -> Optional[str]:
+        return KEY_ENVS.get(self.provider)
 
     def has_api_key(self) -> bool:
-        return bool(_env(self.api_key_env()))
+        env = self.api_key_env()
+        return env is None or bool(_env(env))
+
+    @property
+    def is_chat(self) -> bool:
+        return self.provider in CHAT_PROVIDERS
+
+    def screen_limits(self) -> tuple[int, int]:
+        if self.provider in LOCAL_PROVIDERS:
+            dw, dh = 1024, 640  # fewer image tokens -> much faster local inference
+        else:
+            dw, dh = 1280, 800
+        return self.max_width or dw, self.max_height or dh
+
+    def images_to_keep(self) -> int:
+        if self.keep_images:
+            return self.keep_images
+        return 1 if self.is_chat else 3
 
 
 def load_dotenv_if_present() -> None:
