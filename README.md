@@ -30,6 +30,7 @@ your own key, your own machine, and code you can read.
 | | |
 |---|---|
 | 🔁 **10 providers** | **Claude** and **OpenAI** through their native computer-use tools (most accurate), **Ollama** (free, local, private), and free-tier clouds: **Gemini, Groq, NVIDIA NIM, Mistral, Cerebras, SambaNova, OpenRouter**. Switch with `--provider`. |
+| 🎤 **Voice mode** | `deskpilot --voice`: say your task, hear progress and answers, approve risky steps by saying "yes" or "no". Groq Whisper (free) or offline Whisper for speech-to-text, macOS `say` for speech. |
 | 🏠 **Runs 100% locally** | `--provider ollama` with `gemma4:e4b` needs no API key and no internet: screenshots never leave your Mac. |
 | 🎯 **Retina-correct clicks** | Maps between physical pixels, logical points and model pixels, the main reason other agents click in the wrong place on a Mac. |
 | 🛡️ **3 layers of safety** | The model must `ask_user` before irreversible steps. A deterministic policy blocks risky shortcuts (quit, Trash, log out) and dangerous shell text (`sudo`, `rm -rf`, `curl \| sh`). A **fail-safe** stops everything when you move the mouse into a screen corner. |
@@ -80,6 +81,31 @@ deskpilot "Clean up my Downloads folder" --dry-run
 ```
 
 Run `deskpilot` with no arguments to be asked for a task interactively.
+
+### 🎤 Voice mode: talk to your Mac
+
+```bash
+pip install -e .                 # once after updating: adds microphone support
+deskpilot listen                 # mic test: say something, press Enter, it repeats what it heard
+deskpilot --voice                # say a task, press Enter; DeskPilot talks back
+deskpilot --voice --loop         # assistant mode: keeps asking "What next?" until you say "stop"
+```
+
+How it works: **push-to-talk with Enter.** DeskPilot starts listening when it prompts you, and you press **Enter**
+when you're done speaking. You can also just type and press Enter. While listening, DeskPilot brings its terminal
+to the front and switches back to the app it was working in afterwards.
+
+- **Speech-to-text:** Groq Whisper (`whisper-large-v3-turbo`) with your free `GROQ_API_KEY`. For fully offline speech,
+  run `pip install -e '.[voice-local]'` and set `DESKPILOT_STT=local` (mlx-whisper on Apple Silicon).
+- **Speaking back:** the built-in macOS `say` command, free and offline. It speaks short progress updates,
+  every question, and the final answer. Use `--no-speak` to keep it quiet.
+- **Approvals by voice:** risky actions need a clear spoken "yes". Anything with "no", "stop", "wait" or "cancel"
+  is a no, and an unclear answer counts as a no.
+- **Other languages:** set `DESKPILOT_STT_LANGUAGE=ta` (Tamil), `hi` (Hindi), and so on. Pick a matching voice with
+  `DESKPILOT_TTS_VOICE` (`say -v '?'` lists them).
+- **First run:** macOS asks to allow **Microphone** access for your terminal app. If DeskPilot says the microphone
+  is sending silence, enable it in System Settings → Privacy & Security → Microphone and restart the terminal.
+- With Groq speech-to-text, recordings go to Groq. Use `DESKPILOT_STT=local` to keep audio on your Mac.
 
 ### 🆓 Free and local with Ollama (no API key)
 
@@ -182,6 +208,7 @@ deskpilot/
 │   ├── anthropic_provider.py   # Claude computer toolset + legacy versions, image pruning, caching
 │   ├── openai_provider.py      # Responses API computer tool, batched actions, safety checks
 │   └── chat_provider.py        # Ollama + 7 free-tier clouds: vision + tools, JSON fallback, retries
+├── voice/                 # push-to-talk mic, Groq/local Whisper, macOS say, voice approvals
 ├── desktop/
 │   ├── scaling.py         # physical px ↔ logical pt ↔ model px
 │   ├── keys.py            # xdotool / OpenAI key names → macOS keys
@@ -223,6 +250,11 @@ Every option can be set in `.env` or overridden with a CLI flag.
 | `DESKPILOT_MAX_WIDTH` / `_HEIGHT` | | `1280`×`800` (`1024`×`640` for Ollama) | Screenshot size sent to the model |
 | `DESKPILOT_KEEP_IMAGES` | | `3` (`1` for Ollama/Gemini/OpenRouter) | Screenshots kept in context |
 | `DESKPILOT_SCROLL_MULTIPLIER` | | `3` | Wheel lines per scroll click |
+| `DESKPILOT_STT` | | `groq` | Speech-to-text for `--voice`: `groq` or `local` |
+| `DESKPILOT_STT_MODEL` | | `whisper-large-v3-turbo` | e.g. `whisper-large-v3` for better multilingual accuracy |
+| `DESKPILOT_STT_LANGUAGE` | | auto | `en`, `ta`, `hi`, ... |
+| `DESKPILOT_TTS_VOICE` / `_RATE` | | system / `200` | macOS voice and words per minute |
+| `DESKPILOT_SPEAK_PROGRESS` | | `true` | Speak the model's progress updates in voice mode |
 | `DESKPILOT_RECORD` | `--no-record` | `true` | Save screenshots and replay |
 | `DESKPILOT_RUNS_DIR` | | `runs` | Where replays are written |
 | `DESKPILOT_INSTRUCTIONS` | `--instructions` | | Extra rules for the system prompt |
@@ -256,6 +288,8 @@ exact request JSON and parse real response shapes, so protocol changes show up i
 
 - [ ] Multi-monitor support
 - [ ] Windows and Linux desktop backends
+- [x] Voice mode (push-to-talk, spoken answers and approvals)
+- [ ] Wake word ("Hey DeskPilot") and real-time, interruptible voice conversation
 - [ ] Menu-bar app with a global hotkey and live overlay of the agent's cursor
 - [ ] Accessibility-tree hints (AXUIElement) alongside screenshots for more precise clicks
 - [ ] Reusable "skills" (saved task recipes)

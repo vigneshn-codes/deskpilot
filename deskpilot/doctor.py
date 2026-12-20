@@ -42,7 +42,37 @@ def _accessibility_ok() -> tuple[bool, str]:
         return False, f"could not check ({exc})"
 
 
-def run_checks(settings: Settings) -> list[Check]:
+def voice_checks(settings: Settings) -> list[Check]:
+    import shutil
+
+    checks: list[Check] = []
+    try:
+        import sounddevice as sd
+
+        dev = sd.query_devices(kind="input")
+        checks.append(Check("Microphone", True, f"{dev['name']} (macOS asks for Microphone access on first use)"))
+    except Exception as exc:
+        checks.append(Check("Microphone", False, f"not available ({exc.__class__.__name__}: {exc}) - "
+                                                 "pip install sounddevice, and connect a microphone"))
+    if settings.stt == "groq":
+        import os
+
+        ok = bool(os.environ.get("GROQ_API_KEY"))
+        checks.append(Check("Speech-to-text (Groq Whisper)", ok,
+                            "GROQ_API_KEY set" if ok else "set GROQ_API_KEY, or DESKPILOT_STT=local"))
+    else:
+        try:
+            import mlx_whisper  # noqa: F401
+
+            checks.append(Check("Speech-to-text (local Whisper)", True, "mlx-whisper installed"))
+        except ImportError:
+            checks.append(Check("Speech-to-text (local Whisper)", False, "pip install -e '.[voice-local]'"))
+    say = sys.platform == "darwin" and shutil.which("say") is not None
+    checks.append(Check("Text-to-speech (macOS say)", say, "available" if say else "only on macOS"))
+    return checks
+
+
+def run_checks(settings: Settings, voice: bool = False) -> list[Check]:
     checks: list[Check] = []
     is_mac = sys.platform == "darwin"
     checks.append(Check("macOS", is_mac, platform.platform() if is_mac else
@@ -82,4 +112,6 @@ def run_checks(settings: Settings) -> list[Check]:
                                 f"model sees {g.model_w}x{g.model_h}"))
         except Exception as exc:  # pragma: no cover - macOS only
             checks.append(Check("Display", False, str(exc)))
+    if voice:
+        checks.extend(voice_checks(settings))
     return checks

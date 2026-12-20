@@ -21,7 +21,9 @@ class Recorder:
     def start(self, task: str, meta: dict[str, Any]) -> None:
         if not self.enabled:
             return
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.events = []
+        self._shot = 0
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:-3]
         self.dir = self.root / stamp
         (self.dir / "shots").mkdir(parents=True, exist_ok=True)
         self.log("start", task=task, **meta)

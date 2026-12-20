@@ -50,6 +50,13 @@ class Settings:
     timeout: Optional[int] = field(default_factory=lambda: _env_int("DESKPILOT_TIMEOUT", None))  # seconds per model call
     max_retries: int = field(default_factory=lambda: _env_int("DESKPILOT_MAX_RETRIES", 2))
     reasoning: Optional[str] = field(default_factory=lambda: _env("DESKPILOT_REASONING"))  # none|low|medium|high|off
+    # Voice mode
+    stt: str = field(default_factory=lambda: _env("DESKPILOT_STT", "groq").lower())  # groq | local
+    stt_model: Optional[str] = field(default_factory=lambda: _env("DESKPILOT_STT_MODEL"))
+    stt_language: Optional[str] = field(default_factory=lambda: _env("DESKPILOT_STT_LANGUAGE"))  # e.g. en, ta, hi
+    tts_voice: Optional[str] = field(default_factory=lambda: _env("DESKPILOT_TTS_VOICE"))  # `say -v '?'` lists voices
+    tts_rate: int = field(default_factory=lambda: _env_int("DESKPILOT_TTS_RATE", 200))
+    speak_progress: bool = field(default_factory=lambda: _env("DESKPILOT_SPEAK_PROGRESS", "true").lower() != "false")
 
     def api_key_env(self) -> Optional[str]:
         return KEY_ENVS.get(self.provider)

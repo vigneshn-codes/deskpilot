@@ -28,7 +28,7 @@ from .recorder import Recorder
 from .safety import ConfirmMode, SafetyPolicy
 
 console = Console()
-SUBCOMMANDS = {"run", "doctor"}
+SUBCOMMANDS = {"run", "doctor", "listen"}
 
 
 class TerminalApprover:
@@ -62,14 +62,22 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--no-record", action="store_true", help="do not save screenshots / HTML replay")
     r.add_argument("--instructions", help="extra instructions appended to the system prompt")
     r.add_argument("--countdown", type=int, default=3, help="seconds before the agent takes control")
+    r.add_argument("--voice", action="store_true",
+                   help="speak your task and answers; DeskPilot talks back (push-to-talk with Enter)")
+    r.add_argument("--no-speak", action="store_true", help="with --voice: listen, but don't talk back")
+    r.add_argument("--loop", action="store_true",
+                   help="keep asking for the next task until you say or type 'stop'")
 
     d = sub.add_parser("doctor", help="check permissions, packages and API keys")
     d.add_argument("--provider", choices=list(PROVIDERS), help="provider to check (default: from .env)")
     d.add_argument("--model", help="model to check, e.g. gemma4:e4b")
+    d.add_argument("--voice", action="store_true", help="also check microphone, speech-to-text and speech")
+
+    sub.add_parser("listen", help="test the microphone: record once, show and speak back what was heard")
     return p
 
 
-def cmd_doctor(settings: Settings) -> int:
+def cmd_doctor(settings: Settings, voice: bool = False) -> int:
     from .doctor import run_checks
 
     table = Table(title="DeskPilot doctor", show_lines=False)
@@ -77,12 +85,45 @@ def cmd_doctor(settings: Settings) -> int:
     table.add_column("Status")
     table.add_column("Details", overflow="fold")
     all_ok = True
-    for c in run_checks(settings):
+    for c in run_checks(settings, voice=voice):
         all_ok &= c.ok
         table.add_row(c.name, "[green]OK[/]" if c.ok else "[red]FIX[/]", c.detail)
     console.print(table)
     console.print("[green]Ready to fly.[/]" if all_ok else "[yellow]Fix the items above, then run doctor again.[/]")
     return 0 if all_ok else 1
+
+
+def _setup_voice(settings: Settings, speak: bool):
+    """Build microphone + speech-to-text + text-to-speech. Raises ValueError/RuntimeError with a clear message."""
+    from .voice import PushToTalkRecorder, Speaker, VoiceApprover, VoiceIO, create_transcriber
+    from .voice.focus import FocusManager
+
+    def echo(msg: str) -> None:
+        console.print(msg, highlight=False)
+
+    transcriber = create_transcriber(settings.stt, settings.stt_model, settings.stt_language)
+    speaker = Speaker(voice=settings.tts_voice, rate=settings.tts_rate, enabled=speak)
+    io = VoiceIO(PushToTalkRecorder(input_fn=lambda prompt: console.input(f"[bold cyan]{prompt}[/]")),
+                 transcriber, echo=echo, focus=FocusManager())
+    return io, speaker, VoiceApprover(io, speaker, echo=echo)
+
+
+def cmd_listen(settings: Settings) -> int:
+    """Microphone + speech-to-text check: record once, print and speak back what was heard."""
+    try:
+        io, speaker, _ = _setup_voice(settings, speak=True)
+        console.print(f"[dim]Speech-to-text: {io.transcriber.name} · {getattr(io.transcriber, 'model', '')}[/]")
+        text = io.listen()
+    except (ValueError, RuntimeError) as exc:
+        console.print(f"[red]{exc}[/]")
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    if not text:
+        console.print("[yellow]Nothing recognised. Check the microphone input level in System Settings > Sound.[/]")
+        return 1
+    speaker.say(f"I heard: {text}", wait=True)
+    return 0
 
 
 def cmd_run(args: argparse.Namespace, settings: Settings) -> int:
@@ -99,13 +140,17 @@ def cmd_run(args: argparse.Namespace, settings: Settings) -> int:
     if args.instructions:
         settings.instructions = args.instructions
 
-    task = args.task or Prompt.ask("[bold]What should DeskPilot do?[/]")
-    if not task.strip():
-        console.print("[red]No task given.[/]")
-        return 2
     if not settings.has_api_key():
         console.print(f"[red]{settings.api_key_env()} is not set.[/] Copy .env.example to .env and add your key.")
         return 2
+
+    voice = speaker = voice_approver = None
+    if args.voice:
+        try:
+            voice, speaker, voice_approver = _setup_voice(settings, speak=not args.no_speak)
+        except (ValueError, RuntimeError) as exc:
+            console.print(f"[red]{exc}[/]")
+            return 2
 
     desktop_kind = "fake" if args.dry_run and sys.platform != "darwin" else "auto"
     max_w, max_h = settings.screen_limits()
@@ -148,20 +193,69 @@ def cmd_run(args: argparse.Namespace, settings: Settings) -> int:
             console.print(f"[red]Ollama: {detail}[/]")
             return 2
 
-    hooks = Hooks(
-        on_model_text=lambda step, text: console.print(f"\n[magenta]Model[/] {text}"),
-        on_action=_print_action,
-        waiting=_waiting_spinner,
-    )
-    agent = Agent(provider, executor, TerminalApprover(), SafetyPolicy(ConfirmMode(settings.confirm)),
+    def on_model_text(step: int, text: str) -> None:
+        console.print(f"\n[magenta]Model[/] {text}")
+        if speaker is not None and settings.speak_progress:
+            from .voice import first_sentence
+
+            speaker.say(first_sentence(text))
+
+    hooks = Hooks(on_model_text=on_model_text, on_action=_print_action, waiting=_waiting_spinner)
+    approver = voice_approver if voice is not None else TerminalApprover()
+    agent = Agent(provider, executor, approver, SafetyPolicy(ConfirmMode(settings.confirm)),
                   Recorder(settings.runs_dir, enabled=settings.record), max_steps=settings.max_steps,
                   extra_instructions=settings.instructions, hooks=hooks)
 
+    task = args.task
+    code = runs = 0
+    try:
+        while True:
+            if not task:
+                task = _next_task(voice, speaker, first=runs == 0)
+            if not task or not task.strip():
+                console.print("[red]No task given.[/]")
+                return 2
+            if args.loop and _is_stop(task):
+                if speaker:
+                    speaker.say("Okay, goodbye.", wait=True)
+                return code
+            code = _run_once(agent, task, provider, g, settings, args, speaker)
+            runs += 1
+            if not args.loop:
+                return code
+            task = None
+    except KeyboardInterrupt:
+        console.print("\n[dim]Stopped.[/]")
+        return 130
+    finally:
+        if speaker is not None:
+            speaker.wait()
+
+
+def _is_stop(task: str) -> bool:
+    from .voice import is_stop_command
+
+    return is_stop_command(task)
+
+
+def _next_task(voice, speaker, first: bool) -> str:
+    question = "What should I do?" if first else "What next? Say stop when you're done."
+    if voice is None:
+        return Prompt.ask(f"[bold]{question}[/]")
+    console.print(f"\n[bold]{question}[/]")
+    speaker.say(question)
+    return voice.listen()
+
+
+def _run_once(agent: Agent, task: str, provider, g, settings: Settings, args, speaker) -> int:
     mode = "[cyan]DRY RUN[/] - nothing will be clicked or typed" if args.dry_run else f"confirm: {settings.confirm}"
+    voice_tag = " · 🎤 voice" if args.voice else ""
     console.print(Panel.fit(
-        f"[bold]{task}[/]\n{provider.name} · {getattr(provider, 'model', '')} · screen {g.model_w}x{g.model_h} · {mode}\n"
-        "[dim]Emergency stop: move the mouse into any screen corner, or press Ctrl+C.[/]",
+        f"[bold]{task}[/]\n{provider.name} · {getattr(provider, 'model', '')} · screen {g.model_w}x{g.model_h} · "
+        f"{mode}{voice_tag}\n[dim]Emergency stop: move the mouse into any screen corner, or press Ctrl+C.[/]",
         title=f"DeskPilot {__version__}", border_style="cyan"))
+    if speaker is not None:
+        speaker.say(f"On it: {task}")
     if not args.dry_run:
         for i in range(args.countdown, 0, -1):
             console.print(f"[dim]Taking control in {i}...[/]", end="\r")
@@ -176,6 +270,11 @@ def cmd_run(args: argparse.Namespace, settings: Settings) -> int:
     console.print(f"[dim]{result.steps} steps · {result.input_tokens:,} input / {result.output_tokens:,} output tokens[/]")
     if result.report_path:
         console.print(f"[dim]Replay: {result.report_path}[/]")
+    if speaker is not None:
+        from .voice import speakable
+
+        spoken = speakable(body, 400) if result.success else f"I had to stop. {speakable(body, 200)}"
+        speaker.say(spoken, wait=not args.loop)
     return 0 if result.success else 1
 
 
@@ -226,7 +325,9 @@ def main(argv: list[str] | None = None) -> int:
             settings.provider = args.provider
         if args.model:
             settings.model = args.model
-        return cmd_doctor(settings)
+        return cmd_doctor(settings, voice=args.voice)
+    if args.command == "listen":
+        return cmd_listen(settings)
     return cmd_run(args, settings)
 
 
