@@ -39,8 +39,9 @@ PRESETS: dict[str, dict[str, Any]] = {
                    "base_url": "https://openrouter.ai/api/v1", "key_env": "OPENROUTER_API_KEY"},
     # Free-tier providers with OpenAI-compatible APIs. Defaults are vision-capable
     # models; text-only models (e.g. llama-3.1-8b-instant) cannot see the screen.
+    # reasoning "none": Groq's Qwen 3.8 skips its thinking step -> much faster turns
     "groq": {"backend": "openai", "model": "qwen/qwen3.8-27b",
-             "base_url": "https://api.groq.com/openai/v1", "key_env": "GROQ_API_KEY"},
+             "base_url": "https://api.groq.com/openai/v1", "key_env": "GROQ_API_KEY", "reasoning": "none"},
     "nvidia": {"backend": "openai", "model": "meta/llama-4-maverick-17b-128e-instruct",
                "base_url": "https://integrate.api.nvidia.com/v1", "key_env": "NVIDIA_API_KEY"},
     "mistral": {"backend": "openai", "model": "mistral-small-latest",
@@ -160,7 +161,7 @@ class ChatToolProvider(Provider):
     def __init__(self, geometry: ScreenGeometry, *, preset: str = "ollama", model: Optional[str] = None,
                  base_url: Optional[str] = None, api_key: Optional[str] = None, coords: str = "norm1000",
                  keep_images: int = 1, num_ctx: int = 16384, think: bool = False, temperature: float = 0.1,
-                 timeout: Optional[float] = None, max_retries: int = 2, max_nudges: int = 1, tool_mode: str = "auto",
+                 timeout: Optional[float] = None, max_retries: int = 2, reasoning: Optional[str] = None, max_nudges: int = 1, tool_mode: str = "auto",
                  client: Any = None, http_post: Any = None):
         if preset not in PRESETS:
             raise ValueError(f"unknown preset {preset!r}; choose from {', '.join(PRESETS)}")
@@ -187,6 +188,11 @@ class ChatToolProvider(Provider):
         # the mode actually in use right now ("auto" starts native and may fall back to json)
         self.active_mode = "json" if tool_mode == "json" else "native"
         self.key_env = cfg["key_env"]
+        # reasoning_effort for OpenAI-compatible APIs. Preset default applies only to the preset's own
+        # model; "off" sends nothing.
+        if reasoning is None and model in (None, cfg["model"]):
+            reasoning = cfg.get("reasoning")
+        self.reasoning = None if reasoning in (None, "", "off") else reasoning
         self._http_post = http_post or self._urllib_post
         self.client = client
         if self.backend == "openai" and client is None:
@@ -446,6 +452,8 @@ class ChatToolProvider(Provider):
                                       temperature=self.temperature)
         if self.active_mode == "native":
             kwargs["tools"] = self.tools
+        if self.reasoning:
+            kwargs["extra_body"] = {"reasoning_effort": self.reasoning}
         try:
             resp = self.client.chat.completions.create(**kwargs)
         except openai.APIStatusError as exc:
@@ -465,7 +473,8 @@ class ChatToolProvider(Provider):
         for c in msg.tool_calls or []:
             calls.append((c.function.name, _loads_lenient(c.function.arguments or "{}") or {}, c.id))
         usage = getattr(resp, "usage", None)
-        return (msg.content or "").strip(), calls, int(getattr(usage, "prompt_tokens", 0) or 0), \
+        text = re.sub(r"<think>.*?</think>", "", msg.content or "", flags=re.S).strip()
+        return text, calls, int(getattr(usage, "prompt_tokens", 0) or 0), \
             int(getattr(usage, "completion_tokens", 0) or 0)
 
     def _friendly_api_error(self, status: int, detail: str) -> str:

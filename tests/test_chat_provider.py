@@ -393,3 +393,21 @@ def test_waiting_hook_wraps_model_call(executor):
 
     Agent(ScriptedProvider([Turn(text="done")]), executor, AutoApprover(), hooks=Hooks(waiting=Spy)).run("t")
     assert events == [("start", 1), ("end", 1)]
+
+
+def test_groq_disables_reasoning_by_default():
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json=_completion(
+            '<think>hmm</think>{"name": "finish", "arguments": {"summary": "ok"}}'))
+
+    p = ChatToolProvider(GEOM, preset="groq", client=_openai_client(handler))
+    p.start("t", "S", tiny_png())
+    assert p.next_turn().text == "ok"
+    assert seen[0]["reasoning_effort"] == "none"
+    # a different model, or an explicit "off", sends no reasoning_effort
+    assert ChatToolProvider(GEOM, preset="groq", client=object(), model="other/model").reasoning is None
+    assert ChatToolProvider(GEOM, preset="groq", client=object(), reasoning="off").reasoning is None
+    assert ChatToolProvider(GEOM, preset="mistral", client=object()).reasoning is None

@@ -131,7 +131,7 @@ def cmd_run(args: argparse.Namespace, settings: Settings) -> int:
     elif settings.is_chat:
         provider_kwargs.update(coords=settings.coords, num_ctx=settings.num_ctx, think=settings.think,
                                tool_mode=settings.tool_mode, timeout=settings.timeout,
-                               max_retries=settings.max_retries)
+                               max_retries=settings.max_retries, reasoning=settings.reasoning)
         base = settings.ollama_host if settings.provider == "ollama" else settings.base_url
         if base:
             provider_kwargs["base_url"] = base

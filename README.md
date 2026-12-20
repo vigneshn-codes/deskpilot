@@ -137,6 +137,24 @@ Set `DESKPILOT_TOOL_MODE=json` to always use JSON mode, or `native` to never swi
 
 > Free tiers may use your prompts and screenshots to improve the provider's products. Close anything private first.
 
+### Everyday use
+
+```bash
+deskpilot                       # asks "What should DeskPilot do?" and waits for your task
+deskpilot "<your task>"         # or pass the task directly
+```
+
+Good tasks are specific, with a clear end state:
+
+```bash
+deskpilot "Open Calendar and tell me what's on my schedule tomorrow"
+deskpilot "In Finder, create a folder named Invoices-2026 on the Desktop"
+deskpilot "Open Safari, go to github.com/trending and tell me the top 3 Python repos"
+deskpilot "Open System Settings and turn on Dark Mode"
+```
+
+Set your usual provider once in `.env` (`DESKPILOT_PROVIDER=groq`) so you don't need `--provider` every time.
+
 > 🛑 **Emergency stop:** move the mouse into any corner of the screen, or press **Ctrl+C** in the terminal.
 
 ## 🧠 How it works
@@ -194,6 +212,7 @@ Every option can be set in `.env` or overridden with a CLI flag.
 | `DESKPILOT_NUM_CTX` | | `16384` | Ollama context window |
 | `DESKPILOT_TIMEOUT` | | `120` (`300` for Ollama) | Seconds to wait for one model answer |
 | `DESKPILOT_MAX_RETRIES` | | `2` | Retries for rate limits / timeouts on cloud APIs |
+| `DESKPILOT_REASONING` | | `none` for Groq's default model | `reasoning_effort` for cloud models: `none`, `low`, `medium`, `high`, or `off` (don't send) |
 | `DESKPILOT_TOOL_MODE` | | `auto` | `auto`, `native` or `json`: how tool calls are exchanged with non-native models |
 | `DESKPILOT_THINK` | | `false` | Let Ollama models "think" first (slower, sometimes smarter) |
 | `DESKPILOT_BASE_URL` | | | Custom OpenAI-compatible endpoint for `gemini` / `openrouter` |

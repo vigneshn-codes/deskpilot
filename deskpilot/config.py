@@ -49,6 +49,7 @@ class Settings:
     tool_mode: str = field(default_factory=lambda: _env("DESKPILOT_TOOL_MODE", "auto").lower())
     timeout: Optional[int] = field(default_factory=lambda: _env_int("DESKPILOT_TIMEOUT", None))  # seconds per model call
     max_retries: int = field(default_factory=lambda: _env_int("DESKPILOT_MAX_RETRIES", 2))
+    reasoning: Optional[str] = field(default_factory=lambda: _env("DESKPILOT_REASONING"))  # none|low|medium|high|off
 
     def api_key_env(self) -> Optional[str]:
         return KEY_ENVS.get(self.provider)
