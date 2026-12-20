@@ -37,7 +37,29 @@ PRESETS: dict[str, dict[str, Any]] = {
                "key_env": "GEMINI_API_KEY"},
     "openrouter": {"backend": "openai", "model": "google/gemma-4-31b-it:free",
                    "base_url": "https://openrouter.ai/api/v1", "key_env": "OPENROUTER_API_KEY"},
+    # Free-tier providers with OpenAI-compatible APIs. Defaults are vision-capable
+    # models; text-only models (e.g. llama-3.1-8b-instant) cannot see the screen.
+    "groq": {"backend": "openai", "model": "qwen/qwen3.8-27b",
+             "base_url": "https://api.groq.com/openai/v1", "key_env": "GROQ_API_KEY"},
+    "nvidia": {"backend": "openai", "model": "meta/llama-4-maverick-17b-128e-instruct",
+               "base_url": "https://integrate.api.nvidia.com/v1", "key_env": "NVIDIA_API_KEY"},
+    "mistral": {"backend": "openai", "model": "mistral-small-latest",
+                "base_url": "https://api.mistral.ai/v1", "key_env": "MISTRAL_API_KEY"},
+    "cerebras": {"backend": "openai", "model": "qwen-3.8-27b",
+                 "base_url": "https://api.cerebras.ai/v1", "key_env": "CEREBRAS_API_KEY"},
+    "sambanova": {"backend": "openai", "model": "Llama-4-Maverick-17B-128E-Instruct",
+                  "base_url": "https://api.sambanova.ai/v1", "key_env": "SAMBANOVA_API_KEY"},
 }
+
+# How tool calls are exchanged with the model:
+#   native - the API's function calling (best when the model supports it well)
+#   json   - no tools parameter; the model answers with one JSON object we parse ourselves
+#   auto   - start native, switch to json for the rest of the run if native calling breaks
+TOOL_MODES = ("auto", "native", "json")
+
+
+class ToolCallFormatError(RuntimeError):
+    """The server could not parse the model's tool call (e.g. Ollama HTTP 500 on bad JSON)."""
 
 
 def _coord_doc(mode: str, w: int, h: int) -> str:
@@ -94,6 +116,43 @@ TOOL_GUIDE = """
 NUDGE = ("Do not describe the action - perform it by calling one of the tools now. "
          "If the task is already complete, call finish with a summary.")
 
+JSON_GUIDE = """
+## How to act (IMPORTANT)
+- Reply with exactly ONE JSON object and nothing else - no prose, no code fences:
+  {{"name": "<tool>", "arguments": {{...}}}}
+- Every argument must have a quoted name, e.g. {{"name": "click", "arguments": {{"x": 500, "y": 300}}}}
+- After every action you receive a new screenshot. Look at it before choosing the next action.
+- {coord_rule}
+- Aim for the CENTER of the button, field or icon you want.
+- When the task is done reply {{"name": "finish", "arguments": {{"summary": "..."}}}}
+
+Available tools:
+{tool_list}
+"""
+
+JSON_NUDGE = ('Your last reply was not a valid action. Reply with exactly one JSON object like '
+              '{"name": "click", "arguments": {"x": 500, "y": 300}} and nothing else.')
+
+_TOOL_ERROR_HINTS = ("invalid character", "error parsing tool call", "unmarshal", "tool call",
+                     "tool_call", "function call", "does not support tools", "tools is not supported",
+                     "tool use", "tool_choice", "failed to parse")
+
+
+def _looks_like_tool_error(message: str) -> bool:
+    low = message.lower()
+    return any(h in low for h in _TOOL_ERROR_HINTS)
+
+
+def tool_list_text(tools: list[dict[str, Any]]) -> str:
+    lines = []
+    for t in tools:
+        f = t["function"]
+        props = f["parameters"]["properties"]
+        req = set(f["parameters"].get("required", []))
+        args = ", ".join(f"{k}{'' if k in req else '?'}" for k in props)
+        lines.append(f"- {f['name']}({args}): {f['description']}")
+    return "\n".join(lines)
+
 
 class ChatToolProvider(Provider):
     """Screenshot + function tools over Ollama or an OpenAI-compatible API."""
@@ -101,11 +160,14 @@ class ChatToolProvider(Provider):
     def __init__(self, geometry: ScreenGeometry, *, preset: str = "ollama", model: Optional[str] = None,
                  base_url: Optional[str] = None, api_key: Optional[str] = None, coords: str = "norm1000",
                  keep_images: int = 1, num_ctx: int = 16384, think: bool = False, temperature: float = 0.1,
-                 timeout: float = 300.0, max_nudges: int = 1, client: Any = None, http_post: Any = None):
+                 timeout: float = 300.0, max_nudges: int = 1, tool_mode: str = "auto",
+                 client: Any = None, http_post: Any = None):
         if preset not in PRESETS:
             raise ValueError(f"unknown preset {preset!r}; choose from {', '.join(PRESETS)}")
         if coords not in ("norm1000", "pixels"):
             raise ValueError("coords must be 'norm1000' or 'pixels'")
+        if tool_mode not in TOOL_MODES:
+            raise ValueError(f"tool_mode must be one of {', '.join(TOOL_MODES)}")
         cfg = PRESETS[preset]
         self.name = preset
         self.backend = cfg["backend"]
@@ -119,6 +181,10 @@ class ChatToolProvider(Provider):
         self.temperature = temperature
         self.timeout = timeout
         self.max_nudges = max(0, max_nudges)
+        self.tool_mode = tool_mode
+        # the mode actually in use right now ("auto" starts native and may fall back to json)
+        self.active_mode = "json" if tool_mode == "json" else "native"
+        self.key_env = cfg["key_env"]
         self._http_post = http_post or self._urllib_post
         self.client = client
         if self.backend == "openai" and client is None:
@@ -129,7 +195,9 @@ class ChatToolProvider(Provider):
             key = api_key or (os.environ.get(cfg["key_env"]) if cfg["key_env"] else None)
             if not key:
                 raise ValueError(f"{cfg['key_env']} is not set")
-            self.client = openai.OpenAI(api_key=key, base_url=self.base_url + "/")
+            # max_retries: the SDK backs off and retries 429 rate limits (common on free tiers)
+            self.client = openai.OpenAI(api_key=key, base_url=self.base_url + "/", max_retries=4,
+                                        timeout=timeout)
         self.tools = build_tools(coords, geometry.model_w, geometry.model_h)
         # History in a neutral (OpenAI chat) shape; images stored separately as raw PNG bytes.
         self.messages: list[dict[str, Any]] = []
@@ -142,8 +210,10 @@ class ChatToolProvider(Provider):
         rule = ("Coordinates are on a 0-1000 grid: (0,0) top-left, (1000,1000) bottom-right, (500,500) the center "
                 "of the screen." if self.coords == "norm1000"
                 else f"Coordinates are pixels of the {g.model_w}x{g.model_h} screenshot.")
+        self._base_system = system_prompt
+        self._coord_rule = rule
         self.messages = [
-            {"role": "system", "content": system_prompt + TOOL_GUIDE.format(coord_rule=rule)},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": f"Task: {task}\n\nHere is the current screen.", "image": screenshot_png},
         ]
         self._finished_summary = None
@@ -200,21 +270,31 @@ class ChatToolProvider(Provider):
     def next_turn(self) -> Turn:
         self._prune_images()
         tin = tout = 0
-        for attempt in range(self.max_nudges + 1):
-            if self.backend == "ollama":
-                text, raw_calls, i, o = self._chat_ollama()
-            else:
-                text, raw_calls, i, o = self._chat_openai()
+        nudges = format_errors = 0
+        while True:
+            try:
+                text, raw_calls, i, o = self._chat_once()
+            except ToolCallFormatError as exc:
+                # The model produced a tool call the server could not parse (e.g. gemma writing
+                # {500, 300} instead of {"x": 500, "y": 300}). Switch to JSON mode / retry.
+                format_errors += 1
+                if format_errors > 2:
+                    raise RuntimeError(f"{self.model} keeps producing malformed tool calls ({exc}). "
+                                       f"Try another model, e.g. --model qwen3-vl:8b") from exc
+                if self.tool_mode == "auto" and self.active_mode == "native":
+                    self.active_mode = "json"
+                continue
             tin, tout = tin + i, tout + o
             if not raw_calls and text:
                 recovered = recover_tool_calls(text)
                 if recovered:
                     raw_calls, text = recovered, ""
-            if raw_calls or attempt == self.max_nudges:
+            if raw_calls or nudges >= self.max_nudges:
                 break
             # Small models sometimes describe the next step instead of doing it. Nudge once.
+            nudges += 1
             self.messages.append({"role": "assistant", "content": text or ""})
-            self.messages.append({"role": "user", "content": NUDGE})
+            self.messages.append({"role": "user", "content": JSON_NUDGE if self.active_mode == "json" else NUDGE})
 
         turn = Turn(input_tokens=tin, output_tokens=tout)
         assistant: dict[str, Any] = {"role": "assistant", "content": text or ""}
@@ -272,9 +352,42 @@ class ChatToolProvider(Provider):
                     msg["content"] = f"{msg['content']}\n{REMOVED_IMAGE_NOTE}"
 
     # --------------------------------------------------------------- backends
+    def _chat_once(self):
+        if self.backend == "ollama":
+            return self._chat_ollama()
+        return self._chat_openai()
+
+    def system_text(self) -> str:
+        if self.active_mode == "json":
+            return self._base_system + JSON_GUIDE.format(coord_rule=self._coord_rule,
+                                                         tool_list=tool_list_text(self.tools))
+        return self._base_system + TOOL_GUIDE.format(coord_rule=self._coord_rule)
+
+    def wire_messages(self) -> list[dict[str, Any]]:
+        """History for the current tool mode (neutral shape; backends add their own format)."""
+        out: list[dict[str, Any]] = []
+        for m in self.messages:
+            m = dict(m)
+            if m["role"] == "system":
+                m["content"] = self.system_text()
+            elif self.active_mode == "json":
+                if m["role"] == "assistant" and m.get("tool_calls"):
+                    m = {"role": "assistant", "content": "\n".join(
+                        json.dumps({"name": c["name"], "arguments": c["arguments"]}) for c in m["tool_calls"])}
+                elif m["role"] == "tool":
+                    m = {"role": "user", "content": f"Result of {m.get('name') or 'action'}: {m['content']}"}
+                if out and m["role"] == "user" and out[-1]["role"] == "user":
+                    prev = out[-1]
+                    prev["content"] = f"{prev['content']}\n{m['content']}"
+                    if m.get("image") is not None:
+                        prev["image"] = m["image"]
+                    continue
+            out.append(m)
+        return out
+
     def ollama_payload(self) -> dict[str, Any]:
         msgs = []
-        for m in self.messages:
+        for m in self.wire_messages():
             out: dict[str, Any] = {"role": m["role"], "content": m.get("content") or ""}
             if m.get("image") is not None:
                 out["images"] = [base64.b64encode(m["image"]).decode()]
@@ -284,9 +397,12 @@ class ChatToolProvider(Provider):
             if m["role"] == "tool":
                 out["tool_name"] = m.get("name", "")
             msgs.append(out)
-        return {"model": self.model, "messages": msgs, "tools": self.tools, "stream": False,
-                "think": self.think, "keep_alive": "30m",
-                "options": {"num_ctx": self.num_ctx, "temperature": self.temperature}}
+        payload: dict[str, Any] = {"model": self.model, "messages": msgs, "stream": False,
+                                   "think": self.think, "keep_alive": "30m",
+                                   "options": {"num_ctx": self.num_ctx, "temperature": self.temperature}}
+        if self.active_mode == "native":
+            payload["tools"] = self.tools
+        return payload
 
     def _chat_ollama(self):
         data = self._http_post(f"{self.base_url}/api/chat", self.ollama_payload())
@@ -303,7 +419,7 @@ class ChatToolProvider(Provider):
 
     def openai_messages(self) -> list[dict[str, Any]]:
         msgs = []
-        for m in self.messages:
+        for m in self.wire_messages():
             role = m["role"]
             if role == "tool":
                 msgs.append({"role": "tool", "tool_call_id": m["tool_call_id"], "content": m["content"]})
@@ -314,7 +430,7 @@ class ChatToolProvider(Provider):
                         "name": c["name"], "arguments": json.dumps(c["arguments"])}} for c in m["tool_calls"]]
                 msgs.append(out)
             elif m.get("image") is not None:
-                url = "data:image/png;base64," + base64.b64encode(m["image"]).decode()
+                url = _jpeg_data_url(m["image"])  # JPEG keeps requests small for free-tier size limits
                 msgs.append({"role": role, "content": [{"type": "text", "text": m["content"]},
                                                        {"type": "image_url", "image_url": {"url": url}}]})
             else:
@@ -322,8 +438,21 @@ class ChatToolProvider(Provider):
         return msgs
 
     def _chat_openai(self):
-        resp = self.client.chat.completions.create(model=self.model, messages=self.openai_messages(),
-                                                   tools=self.tools, temperature=self.temperature)
+        import openai
+
+        kwargs: dict[str, Any] = dict(model=self.model, messages=self.openai_messages(),
+                                      temperature=self.temperature)
+        if self.active_mode == "native":
+            kwargs["tools"] = self.tools
+        try:
+            resp = self.client.chat.completions.create(**kwargs)
+        except openai.APIStatusError as exc:
+            detail = _error_text(exc)
+            if exc.status_code in (400, 422, 500) and _looks_like_tool_error(detail):
+                raise ToolCallFormatError(detail) from exc
+            raise RuntimeError(self._friendly_api_error(exc.status_code, detail)) from exc
+        except openai.APIConnectionError as exc:
+            raise RuntimeError(f"Cannot reach {self.name} at {self.base_url}: {exc}") from exc
         msg = resp.choices[0].message
         calls = []
         for c in msg.tool_calls or []:
@@ -331,6 +460,17 @@ class ChatToolProvider(Provider):
         usage = getattr(resp, "usage", None)
         return (msg.content or "").strip(), calls, int(getattr(usage, "prompt_tokens", 0) or 0), \
             int(getattr(usage, "completion_tokens", 0) or 0)
+
+    def _friendly_api_error(self, status: int, detail: str) -> str:
+        if status in (401, 403):
+            return f"{self.name} rejected the API key ({status}). Check {self.key_env} in your .env. {detail}"
+        if status == 404:
+            return (f"{self.name} has no model '{self.model}' ({detail}). Pick a vision model your account "
+                    f"can use and pass it with --model.")
+        if status == 429:
+            return (f"{self.name} rate limit reached even after retries ({detail}). Free tiers cap requests "
+                    f"per minute/day - wait a bit, or switch with --provider.")
+        return f"{self.name} returned HTTP {status}: {detail}"
 
     def _urllib_post(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
         req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
@@ -342,6 +482,8 @@ class ChatToolProvider(Provider):
             body = exc.read().decode(errors="replace")[:500]
             if exc.code == 404 and "not found" in body.lower():
                 raise RuntimeError(f"Ollama model '{self.model}' is not installed. Run: ollama pull {self.model}") from exc
+            if exc.code == 500 and _looks_like_tool_error(body):
+                raise ToolCallFormatError(body) from exc
             raise RuntimeError(f"Ollama returned HTTP {exc.code}: {body}") from exc
         except urllib.error.URLError as exc:
             raise RuntimeError(f"Cannot reach Ollama at {self.base_url}. Is it running? Start the Ollama app "
@@ -350,11 +492,41 @@ class ChatToolProvider(Provider):
 
 # ---------------------------------------------------------------- helpers
 def _loads_lenient(text: str) -> Optional[dict[str, Any]]:
-    try:
-        val = json.loads(text)
-        return val if isinstance(val, dict) else None
-    except (json.JSONDecodeError, TypeError):
+    """json.loads, plus a repair pass for unquoted keys and single quotes ({x: 5, 'y': 6})."""
+    if not isinstance(text, str):
         return None
+    attempts = [text]
+    fixed = re.sub(r"([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:", r'\1"\2":', text)
+    attempts.append(fixed)
+    attempts.append(fixed.replace("'", '"'))
+    for cand in attempts:
+        try:
+            val = json.loads(cand)
+            return val if isinstance(val, dict) else None
+        except (json.JSONDecodeError, TypeError):
+            continue
+    return None
+
+
+def _jpeg_data_url(png: bytes, quality: int = 85) -> str:
+    import io
+
+    from PIL import Image
+
+    img = Image.open(io.BytesIO(png)).convert("RGB")
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def _error_text(exc: Any) -> str:
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        err = body.get("error", body)
+        if isinstance(err, dict):
+            return str(err.get("message") or err)
+        return str(err)
+    return str(getattr(exc, "message", "") or exc)
 
 
 _TOOL_NAMES = {"click", "type_text", "press_keys", "scroll", "drag", "move_mouse", "wait", "ask_user", "finish"}

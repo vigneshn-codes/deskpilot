@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -64,11 +65,12 @@ class Agent:
         except Exception as exc:
             if type(exc).__name__ == "FailSafeException":
                 result.reason = "stopped by fail-safe (mouse moved to a screen corner)"
+            elif isinstance(exc, RuntimeError):
+                result.reason = str(exc)  # our own friendly errors (provider, Ollama, rate limits...)
             else:
-                result.reason = f"error: {type(exc).__name__}: {exc}"
-                self.recorder.finish(success=False, reason=result.reason, steps=result.steps,
-                                     input_tokens=result.input_tokens, output_tokens=result.output_tokens)
-                raise
+                result.reason = f"unexpected error: {type(exc).__name__}: {exc}"
+                if os.environ.get("DESKPILOT_DEBUG"):
+                    raise
         report = self.recorder.finish(success=result.success, reason=result.reason, answer=result.answer,
                                       steps=result.steps, input_tokens=result.input_tokens,
                                       output_tokens=result.output_tokens)

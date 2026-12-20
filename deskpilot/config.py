@@ -7,9 +7,11 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 LOCAL_PROVIDERS = {"ollama"}
-CHAT_PROVIDERS = {"ollama", "gemini", "openrouter"}
-KEY_ENVS = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY",
-            "gemini": "GEMINI_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
+CHAT_PROVIDERS = {"ollama", "gemini", "groq", "nvidia", "mistral", "cerebras", "sambanova", "openrouter"}
+KEY_ENVS = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY",
+            "groq": "GROQ_API_KEY", "nvidia": "NVIDIA_API_KEY", "mistral": "MISTRAL_API_KEY",
+            "cerebras": "CEREBRAS_API_KEY", "sambanova": "SAMBANOVA_API_KEY",
+            "openrouter": "OPENROUTER_API_KEY"}
 
 
 def _env(name: str, default: Optional[str] = None) -> Optional[str]:
@@ -44,6 +46,7 @@ class Settings:
     coords: str = field(default_factory=lambda: _env("DESKPILOT_COORDS", "norm1000"))
     num_ctx: int = field(default_factory=lambda: _env_int("DESKPILOT_NUM_CTX", 16384))
     think: bool = field(default_factory=lambda: _env("DESKPILOT_THINK", "false").lower() == "true")
+    tool_mode: str = field(default_factory=lambda: _env("DESKPILOT_TOOL_MODE", "auto").lower())
 
     def api_key_env(self) -> Optional[str]:
         return KEY_ENVS.get(self.provider)

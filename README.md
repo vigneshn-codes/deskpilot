@@ -29,7 +29,7 @@ your own key, your own machine, and code you can read.
 
 | | |
 |---|---|
-| 🔁 **5 providers** | **Claude** and **OpenAI** through their native computer-use tools (most accurate), plus **Ollama** (free, local, private), **Gemini** (free tier) and **OpenRouter** through vision + function calling. Switch with `--provider`. |
+| 🔁 **10 providers** | **Claude** and **OpenAI** through their native computer-use tools (most accurate), **Ollama** (free, local, private), and free-tier clouds: **Gemini, Groq, NVIDIA NIM, Mistral, Cerebras, SambaNova, OpenRouter**. Switch with `--provider`. |
 | 🏠 **Runs 100% locally** | `--provider ollama` with `gemma4:e4b` needs no API key and no internet: screenshots never leave your Mac. |
 | 🎯 **Retina-correct clicks** | Maps between physical pixels, logical points and model pixels, the main reason other agents click in the wrong place on a Mac. |
 | 🛡️ **3 layers of safety** | The model must `ask_user` before irreversible steps. A deterministic policy blocks risky shortcuts (quit, Trash, log out) and dangerous shell text (`sudo`, `rm -rf`, `curl \| sh`). A **fail-safe** stops everything when you move the mouse into a screen corner. |
@@ -104,13 +104,36 @@ To keep each step fast, local models get a smaller screenshot (1024×640), only 
 and the model is kept loaded in memory between steps. Local models are less precise than Claude or OpenAI computer use,
 so they work best on simple tasks with large buttons. Keep tasks short and specific.
 
-### 🆓 Free cloud: Gemini or OpenRouter
+### 🆓 Free cloud APIs (free key, no card)
+
+Each free tier caps **requests**, and every DeskPilot step is one request, so a task with 10 steps uses 10 requests.
+DeskPilot needs a model that can **see images and call tools**. Text-only models (e.g. Groq's `llama-3.1-8b-instant`)
+can't read the screen, so each provider below defaults to a vision model.
+
+| `--provider` | Key in `.env` | Default vision model | Get a key |
+|---|---|---|---|
+| `gemini` | `GEMINI_API_KEY` | `gemini-3.8-flash` | [aistudio.google.com](https://aistudio.google.com/apikey) |
+| `groq` | `GROQ_API_KEY` | `qwen/qwen3.8-27b` | [console.groq.com](https://console.groq.com/keys) |
+| `nvidia` | `NVIDIA_API_KEY` | `meta/llama-4-maverick-17b-128e-instruct` | [build.nvidia.com](https://build.nvidia.com) |
+| `mistral` | `MISTRAL_API_KEY` | `mistral-small-latest` | [console.mistral.ai](https://console.mistral.ai/api-keys) |
+| `cerebras` | `CEREBRAS_API_KEY` | `qwen-3.8-27b` | [cloud.cerebras.ai](https://cloud.cerebras.ai) |
+| `sambanova` | `SAMBANOVA_API_KEY` | `Llama-4-Maverick-17B-128E-Instruct` | [cloud.sambanova.ai](https://cloud.sambanova.ai/apis) |
+| `openrouter` | `OPENROUTER_API_KEY` | `google/gemma-4-31b-it:free` | [openrouter.ai](https://openrouter.ai/keys) |
 
 ```bash
-# Free key, no card: https://aistudio.google.com/apikey
-GEMINI_API_KEY=... deskpilot "..." --provider gemini              # default model: gemini-3.8-flash
-OPENROUTER_API_KEY=... deskpilot "..." --provider openrouter --model <vision-model-id>:free
+deskpilot "Open Notes and type hello" --provider groq
+deskpilot "..." --provider nvidia --model mistralai/mistral-small-4-119b-2603   # any vision model your key can use
 ```
+
+Model catalogs and limits change often. If a default model is retired, pass another vision model with `--model`.
+Rate-limited requests (HTTP 429) are retried automatically with backoff.
+
+#### When a model's tool calling is flaky
+
+Some models (especially small local ones) sometimes write broken tool calls, e.g. `{500, 300}` instead of
+`{"x": 500, "y": 300}`. With the default `DESKPILOT_TOOL_MODE=auto`, DeskPilot notices and switches that run to
+**JSON mode**: the model replies with one JSON object, and DeskPilot parses it itself, repairing unquoted keys.
+Set `DESKPILOT_TOOL_MODE=json` to always use JSON mode, or `native` to never switch.
 
 > Free tiers may use your prompts and screenshots to improve the provider's products. Close anything private first.
 
@@ -140,7 +163,7 @@ deskpilot/
 ├── providers/
 │   ├── anthropic_provider.py   # Claude computer toolset + legacy versions, image pruning, caching
 │   ├── openai_provider.py      # Responses API computer tool, batched actions, safety checks
-│   └── chat_provider.py        # Ollama / Gemini / OpenRouter: vision + function tools, JSON recovery
+│   └── chat_provider.py        # Ollama + 7 free-tier clouds: vision + tools, JSON fallback, retries
 ├── desktop/
 │   ├── scaling.py         # physical px ↔ logical pt ↔ model px
 │   ├── keys.py            # xdotool / OpenAI key names → macOS keys
@@ -164,11 +187,12 @@ Every option can be set in `.env` or overridden with a CLI flag.
 
 | Env var | Flag | Default | What it does |
 |---|---|---|---|
-| `DESKPILOT_PROVIDER` | `--provider` | `anthropic` | `anthropic`, `openai`, `ollama`, `gemini`, `openrouter` |
+| `DESKPILOT_PROVIDER` | `--provider` | `anthropic` | `anthropic`, `openai`, `ollama`, `gemini`, `groq`, `nvidia`, `mistral`, `cerebras`, `sambanova`, `openrouter` |
 | `DESKPILOT_MODEL` | `--model` | per provider | e.g. `claude-sonnet-5-5`, `gpt-6.2-sol`, `gemma4:e4b`, `gemini-3.8-flash` |
 | `OLLAMA_HOST` | | `http://localhost:11434` | Where Ollama runs |
 | `DESKPILOT_COORDS` | | `norm1000` | Coordinate style for Ollama/Gemini/OpenRouter models: `norm1000` (0-1000 grid) or `pixels` |
 | `DESKPILOT_NUM_CTX` | | `16384` | Ollama context window |
+| `DESKPILOT_TOOL_MODE` | | `auto` | `auto`, `native` or `json`: how tool calls are exchanged with non-native models |
 | `DESKPILOT_THINK` | | `false` | Let Ollama models "think" first (slower, sometimes smarter) |
 | `DESKPILOT_BASE_URL` | | | Custom OpenAI-compatible endpoint for `gemini` / `openrouter` |
 | `DESKPILOT_CONFIRM` | `--confirm` | `risky` | `risky`, `always`, `never` |

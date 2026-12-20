@@ -48,7 +48,8 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("run", help="run a task (default command)")
     r.add_argument("task", nargs="?", help="what you want done, in plain English")
     r.add_argument("--provider", choices=list(PROVIDERS),
-                   help="anthropic (default) | openai | ollama (local, free) | gemini | openrouter")
+                   help="anthropic (default) | openai | ollama (local) | gemini | groq | nvidia | mistral | "
+                        "cerebras | sambanova | openrouter")
     r.add_argument("--model", help="model id, e.g. claude-opus-5-5, gpt-6.2-sol, gemma4:e4b")
     r.add_argument("--max-steps", type=int, help="maximum model turns (default 40)")
     r.add_argument("--confirm", choices=[m.value for m in ConfirmMode],
@@ -126,7 +127,8 @@ def cmd_run(args: argparse.Namespace, settings: Settings) -> int:
     elif settings.provider == "openai" and settings.openai_reasoning_effort:
         provider_kwargs["reasoning_effort"] = settings.openai_reasoning_effort
     elif settings.is_chat:
-        provider_kwargs.update(coords=settings.coords, num_ctx=settings.num_ctx, think=settings.think)
+        provider_kwargs.update(coords=settings.coords, num_ctx=settings.num_ctx, think=settings.think,
+                               tool_mode=settings.tool_mode)
         base = settings.ollama_host if settings.provider == "ollama" else settings.base_url
         if base:
             provider_kwargs["base_url"] = base

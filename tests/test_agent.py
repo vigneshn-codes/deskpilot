@@ -117,3 +117,13 @@ def test_keyboard_interrupt_is_clean_stop(executor):
 
 def test_action_result_error_helper():
     assert ActionResult.error("x").ok is False
+
+
+def test_provider_runtime_error_becomes_clean_stop(executor, tmp_path):
+    class Down(ScriptedProvider):
+        def next_turn(self):
+            raise RuntimeError("Cannot reach Ollama at http://localhost:11434. Is it running?")
+
+    result = Agent(Down([]), executor, AutoApprover(), recorder=Recorder(tmp_path)).run("t")
+    assert not result.success and result.reason.startswith("Cannot reach Ollama")
+    assert result.report_path and "Cannot reach Ollama" in open(result.report_path).read()

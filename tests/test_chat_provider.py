@@ -193,7 +193,7 @@ def test_gemini_openai_compatible_roundtrip():
     assert turn.calls[0].action.text == "hi" and turn.input_tokens == 500
     first = seen[0]
     assert first["model"] == "gemini-3.8-flash"
-    assert first["messages"][1]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert first["messages"][1]["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
     p.submit([(turn.calls[0], ActionResult(text="OK"))], tiny_png())
     assert p.next_turn().text == "typed"
     second = seen[1]["messages"]
@@ -224,3 +224,138 @@ def test_cli_end_to_end_with_fake_ollama(fake_ollama, monkeypatch, tmp_path):
     assert len(srv.requests) == 3
     report = next(tmp_path.glob("*/report.html")).read_text()
     assert "Notes is open." in report and "press command+space" in report
+
+
+def _error_server(replies):
+    srv = FakeOllama([])
+    srv.replies = list(replies)
+    handler_cls = srv.server.RequestHandlerClass
+    orig = handler_cls.do_POST
+
+    def do_POST(self):
+        nxt = srv.replies[0]
+        if isinstance(nxt, tuple) and nxt[0] == "error":
+            srv.replies.pop(0)
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            srv.requests.append(body)
+            self._send(nxt[1], {"error": nxt[2]})
+            return
+        orig(self)
+
+    handler_cls.do_POST = do_POST
+    return srv
+
+
+def test_ollama_malformed_tool_call_falls_back_to_json_mode():
+    """The exact failure from a real gemma4:e4b run: Ollama 500 'invalid character '5' ...'."""
+    srv = _error_server([
+        ("error", 500, "invalid character '5' looking for beginning of object key string"),
+        reply('{"name": "press_keys", "arguments": {"keys": "cmd+space"}}'),
+        reply('{name: "click", arguments: {x: 500, y: 250}}'),  # unquoted keys get repaired
+        reply('{"name": "finish", "arguments": {"summary": "done"}}'),
+    ])
+    try:
+        p = ChatToolProvider(GEOM, preset="ollama", base_url=srv.url)
+        p.start("t", "SYSTEM", tiny_png())
+        turn = p.next_turn()
+        assert p.active_mode == "json"
+        assert turn.calls[0].action.keys == ["command", "space"]
+        retry = srv.requests[1]
+        assert "tools" not in retry
+        assert "Reply with exactly ONE JSON object" in retry["messages"][0]["content"]
+        assert "click(x, y, button?, clicks?, modifiers?)" in retry["messages"][0]["content"]
+
+        p.submit([(turn.calls[0], ActionResult(text="OK"))], tiny_png())
+        turn2 = p.next_turn()
+        assert turn2.calls[0].action.kind == Kind.CLICK and turn2.calls[0].action.y == 160
+        msgs = srv.requests[2]["messages"]
+        # in JSON mode, earlier tool calls/results are sent as plain text, roles alternate
+        assert msgs[2] == {"role": "assistant",
+                           "content": '{"name": "press_keys", "arguments": {"keys": "cmd+space"}}'}
+        assert msgs[3]["role"] == "user" and msgs[3]["content"].startswith("Result of press_keys: OK")
+        assert "images" in msgs[3]
+        assert all(m["role"] != "tool" for m in msgs)
+
+        p.submit([(turn2.calls[0], ActionResult(text="OK"))], tiny_png())
+        assert p.next_turn().text == "done"
+    finally:
+        srv.close()
+
+
+def test_ollama_gives_up_after_repeated_format_errors():
+    err = ("error", 500, "error parsing tool call: invalid character")
+    srv = _error_server([err, err, err])
+    try:
+        p = ChatToolProvider(GEOM, preset="ollama", base_url=srv.url)
+        p.start("t", "S", tiny_png())
+        with pytest.raises(RuntimeError, match="malformed tool calls"):
+            p.next_turn()
+    finally:
+        srv.close()
+
+
+def test_forced_json_mode_sends_no_tools(fake_ollama):
+    srv = fake_ollama([reply('{"name": "finish", "arguments": {"summary": "ok"}}')])
+    p = ChatToolProvider(GEOM, preset="ollama", base_url=srv.url, tool_mode="json")
+    p.start("t", "S", tiny_png())
+    assert p.next_turn().text == "ok"
+    assert "tools" not in srv.requests[0]
+
+
+def _openai_client(handler, base="https://api.groq.com/openai/v1/"):
+    return openai.OpenAI(api_key="k", base_url=base, max_retries=0,
+                         http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+
+def _completion(content=None, tool_calls=None):
+    msg = {"role": "assistant", "content": content}
+    if tool_calls:
+        msg["tool_calls"] = tool_calls
+    return {"id": "x", "object": "chat.completion", "created": 1, "model": "m",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": msg}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}}
+
+
+def test_openai_compatible_tool_error_falls_back_to_json():
+    seen = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        seen.append(body)
+        if len(seen) == 1:
+            return httpx.Response(400, json={"error": {"message": "This model does not support tools"}})
+        return httpx.Response(200, json=_completion('{"name": "finish", "arguments": {"summary": "fine"}}'))
+
+    p = ChatToolProvider(GEOM, preset="sambanova", client=_openai_client(handler, "https://api.sambanova.ai/v1/"))
+    p.start("t", "S", tiny_png())
+    assert p.next_turn().text == "fine"
+    assert "tools" in seen[0] and "tools" not in seen[1]
+    assert seen[1]["model"] == "Llama-4-Maverick-17B-128E-Instruct"
+
+
+@pytest.mark.parametrize("status,needle", [(401, "GROQ_API_KEY"), (429, "rate limit"), (404, "--model")])
+def test_openai_compatible_friendly_errors(status, needle):
+    def handler(request):
+        return httpx.Response(status, json={"error": {"message": "nope"}})
+
+    p = ChatToolProvider(GEOM, preset="groq", client=_openai_client(handler))
+    p.start("t", "S", tiny_png())
+    with pytest.raises(RuntimeError, match=needle):
+        p.next_turn()
+
+
+@pytest.mark.parametrize("preset,env,model,host", [
+    ("groq", "GROQ_API_KEY", "qwen/qwen3.8-27b", "api.groq.com"),
+    ("nvidia", "NVIDIA_API_KEY", "meta/llama-4-maverick-17b-128e-instruct", "integrate.api.nvidia.com"),
+    ("mistral", "MISTRAL_API_KEY", "mistral-small-latest", "api.mistral.ai"),
+    ("cerebras", "CEREBRAS_API_KEY", "qwen-3.8-27b", "api.cerebras.ai"),
+    ("sambanova", "SAMBANOVA_API_KEY", "Llama-4-Maverick-17B-128E-Instruct", "api.sambanova.ai"),
+])
+def test_free_tier_presets(monkeypatch, preset, env, model, host):
+    monkeypatch.delenv(env, raising=False)
+    with pytest.raises(ValueError, match=env):
+        ChatToolProvider(GEOM, preset=preset)
+    monkeypatch.setenv(env, "test-key")
+    p = ChatToolProvider(GEOM, preset=preset)
+    assert p.model == model and host in str(p.client.base_url)
+    assert p.client.max_retries == 4
