@@ -223,11 +223,10 @@ def test_listen_command(monkeypatch):
 
 
 def test_focus_wraps_listening_and_is_noop_off_mac():
+    import sys
     from contextlib import contextmanager
 
     from deskpilot.voice.focus import FocusManager
-
-    import sys
 
     fm = FocusManager()
     assert fm.enabled is (sys.platform == "darwin")  # real AppKit on macOS, harmless no-op elsewhere
