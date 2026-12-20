@@ -227,7 +227,12 @@ def test_focus_wraps_listening_and_is_noop_off_mac():
 
     from deskpilot.voice.focus import FocusManager
 
-    assert not FocusManager().enabled  # Linux CI: harmless no-op
+    import sys
+
+    fm = FocusManager()
+    assert fm.enabled is (sys.platform == "darwin")  # real AppKit on macOS, harmless no-op elsewhere
+    with fm.terminal_in_front():  # must never fail, even without a GUI session
+        pass
     events = []
 
     class Focus:
