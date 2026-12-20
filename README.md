@@ -192,6 +192,8 @@ Every option can be set in `.env` or overridden with a CLI flag.
 | `OLLAMA_HOST` | | `http://localhost:11434` | Where Ollama runs |
 | `DESKPILOT_COORDS` | | `norm1000` | Coordinate style for Ollama/Gemini/OpenRouter models: `norm1000` (0-1000 grid) or `pixels` |
 | `DESKPILOT_NUM_CTX` | | `16384` | Ollama context window |
+| `DESKPILOT_TIMEOUT` | | `120` (`300` for Ollama) | Seconds to wait for one model answer |
+| `DESKPILOT_MAX_RETRIES` | | `2` | Retries for rate limits / timeouts on cloud APIs |
 | `DESKPILOT_TOOL_MODE` | | `auto` | `auto`, `native` or `json`: how tool calls are exchanged with non-native models |
 | `DESKPILOT_THINK` | | `false` | Let Ollama models "think" first (slower, sometimes smarter) |
 | `DESKPILOT_BASE_URL` | | | Custom OpenAI-compatible endpoint for `gemini` / `openrouter` |

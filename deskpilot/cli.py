@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import sys
+import threading
 import time
+from contextlib import contextmanager
 
 from rich.console import Console
 from rich.panel import Panel
@@ -128,7 +130,8 @@ def cmd_run(args: argparse.Namespace, settings: Settings) -> int:
         provider_kwargs["reasoning_effort"] = settings.openai_reasoning_effort
     elif settings.is_chat:
         provider_kwargs.update(coords=settings.coords, num_ctx=settings.num_ctx, think=settings.think,
-                               tool_mode=settings.tool_mode)
+                               tool_mode=settings.tool_mode, timeout=settings.timeout,
+                               max_retries=settings.max_retries)
         base = settings.ollama_host if settings.provider == "ollama" else settings.base_url
         if base:
             provider_kwargs["base_url"] = base
@@ -148,6 +151,7 @@ def cmd_run(args: argparse.Namespace, settings: Settings) -> int:
     hooks = Hooks(
         on_model_text=lambda step, text: console.print(f"\n[magenta]Model[/] {text}"),
         on_action=_print_action,
+        waiting=_waiting_spinner,
     )
     agent = Agent(provider, executor, TerminalApprover(), SafetyPolicy(ConfirmMode(settings.confirm)),
                   Recorder(settings.runs_dir, enabled=settings.record), max_steps=settings.max_steps,
@@ -173,6 +177,30 @@ def cmd_run(args: argparse.Namespace, settings: Settings) -> int:
     if result.report_path:
         console.print(f"[dim]Replay: {result.report_path}[/]")
     return 0 if result.success else 1
+
+
+@contextmanager
+def _waiting_spinner(step: int):
+    """Live 'waiting for model' line with an elapsed-time counter, so a slow model never looks frozen."""
+    start = time.monotonic()
+    with console.status(f"[cyan]Step {step}: waiting for the model...[/]", spinner="dots") as status:
+        stop = threading.Event()
+
+        def tick():
+            while not stop.wait(1.0):
+                secs = int(time.monotonic() - start)
+                hint = "  [dim](large or free-tier models can be slow; Ctrl+C to stop)[/]" if secs >= 20 else ""
+                status.update(f"[cyan]Step {step}: waiting for the model... {secs}s[/]{hint}")
+
+        t = threading.Thread(target=tick, daemon=True)
+        t.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            secs = time.monotonic() - start
+            if secs >= 5:
+                console.print(f"  [dim]model answered in {secs:.0f}s[/]")
 
 
 def _print_action(step: int, desc: str, res: ActionResult) -> None:

@@ -160,7 +160,7 @@ class ChatToolProvider(Provider):
     def __init__(self, geometry: ScreenGeometry, *, preset: str = "ollama", model: Optional[str] = None,
                  base_url: Optional[str] = None, api_key: Optional[str] = None, coords: str = "norm1000",
                  keep_images: int = 1, num_ctx: int = 16384, think: bool = False, temperature: float = 0.1,
-                 timeout: float = 300.0, max_nudges: int = 1, tool_mode: str = "auto",
+                 timeout: Optional[float] = None, max_retries: int = 2, max_nudges: int = 1, tool_mode: str = "auto",
                  client: Any = None, http_post: Any = None):
         if preset not in PRESETS:
             raise ValueError(f"unknown preset {preset!r}; choose from {', '.join(PRESETS)}")
@@ -179,7 +179,9 @@ class ChatToolProvider(Provider):
         self.num_ctx = num_ctx
         self.think = think
         self.temperature = temperature
-        self.timeout = timeout
+        # Local models can be slow on the first step (loading into memory); cloud models should answer
+        # within ~2 minutes - anything longer is usually a stuck queue on a free endpoint.
+        self.timeout = float(timeout) if timeout else (300.0 if cfg["backend"] == "ollama" else 120.0)
         self.max_nudges = max(0, max_nudges)
         self.tool_mode = tool_mode
         # the mode actually in use right now ("auto" starts native and may fall back to json)
@@ -195,9 +197,9 @@ class ChatToolProvider(Provider):
             key = api_key or (os.environ.get(cfg["key_env"]) if cfg["key_env"] else None)
             if not key:
                 raise ValueError(f"{cfg['key_env']} is not set")
-            # max_retries: the SDK backs off and retries 429 rate limits (common on free tiers)
-            self.client = openai.OpenAI(api_key=key, base_url=self.base_url + "/", max_retries=4,
-                                        timeout=timeout)
+            # max_retries: the SDK backs off and retries 429s / timeouts (common on free tiers)
+            self.client = openai.OpenAI(api_key=key, base_url=self.base_url + "/", max_retries=max_retries,
+                                        timeout=self.timeout)
         self.tools = build_tools(coords, geometry.model_w, geometry.model_h)
         # History in a neutral (OpenAI chat) shape; images stored separately as raw PNG bytes.
         self.messages: list[dict[str, Any]] = []
@@ -451,6 +453,11 @@ class ChatToolProvider(Provider):
             if exc.status_code in (400, 422, 500) and _looks_like_tool_error(detail):
                 raise ToolCallFormatError(detail) from exc
             raise RuntimeError(self._friendly_api_error(exc.status_code, detail)) from exc
+        except openai.APITimeoutError as exc:
+            raise RuntimeError(
+                f"{self.name} did not answer within {self.timeout:.0f}s (tried {self.client.max_retries + 1} times). "
+                f"'{self.model}' may be overloaded or queued on the free tier. Try a faster vision model with "
+                f"--model, another --provider, or raise DESKPILOT_TIMEOUT.") from exc
         except openai.APIConnectionError as exc:
             raise RuntimeError(f"Cannot reach {self.name} at {self.base_url}: {exc}") from exc
         msg = resp.choices[0].message

@@ -24,7 +24,7 @@ def create_provider(name: str, *, geometry, model=None, **kwargs) -> Provider:
         from .chat_provider import ChatToolProvider
 
         allowed = {k: v for k, v in kwargs.items() if k in (
-            "base_url", "api_key", "coords", "keep_images", "num_ctx", "think", "temperature", "timeout",
+            "base_url", "api_key", "coords", "keep_images", "num_ctx", "think", "temperature", "timeout", "max_retries",
             "tool_mode", "client", "http_post")}
         return ChatToolProvider(geometry, preset=name, model=model, **allowed)
     raise ValueError(f"unknown provider: {name} (choose from {', '.join(PROVIDERS)})")

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import os
+from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from .actions import ActionResult, Kind
 from .desktop import Executor
@@ -34,6 +35,8 @@ class Aborted(Exception):
 class Hooks:
     on_model_text: Callable[[int, str], None] = lambda step, text: None
     on_action: Callable[[int, str, ActionResult], None] = lambda step, desc, res: None
+    # returns a context manager shown while the model is thinking (CLI: live spinner + timer)
+    waiting: Callable[[int], Any] = lambda step: nullcontext()
 
 
 class Agent:
@@ -91,7 +94,8 @@ class Agent:
 
         for step in range(1, self.max_steps + 1):
             result.steps = step
-            turn = self.provider.next_turn()
+            with self.hooks.waiting(step):
+                turn = self.provider.next_turn()
             result.input_tokens += turn.input_tokens
             result.output_tokens += turn.output_tokens
             if turn.text:

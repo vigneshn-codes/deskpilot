@@ -358,4 +358,38 @@ def test_free_tier_presets(monkeypatch, preset, env, model, host):
     monkeypatch.setenv(env, "test-key")
     p = ChatToolProvider(GEOM, preset=preset)
     assert p.model == model and host in str(p.client.base_url)
-    assert p.client.max_retries == 4
+    assert p.client.max_retries == 2 and p.timeout == 120.0
+
+
+def test_cloud_timeout_gives_clear_message():
+    def handler(request):
+        raise httpx.ReadTimeout("slow", request=request)
+
+    p = ChatToolProvider(GEOM, preset="nvidia", client=_openai_client(handler, "https://integrate.api.nvidia.com/v1/"),
+                         model="moonshotai/kimi-k3.1-pro")
+    p.start("t", "S", tiny_png())
+    with pytest.raises(RuntimeError, match="did not answer within 120s"):
+        p.next_turn()
+
+
+def test_waiting_hook_wraps_model_call(executor):
+    from deskpilot.agent import Agent, Hooks
+    from deskpilot.providers.base import Turn
+    from deskpilot.safety import AutoApprover
+
+    from .test_agent import ScriptedProvider
+
+    events = []
+
+    class Spy:
+        def __init__(self, step):
+            self.step = step
+
+        def __enter__(self):
+            events.append(("start", self.step))
+
+        def __exit__(self, *a):
+            events.append(("end", self.step))
+
+    Agent(ScriptedProvider([Turn(text="done")]), executor, AutoApprover(), hooks=Hooks(waiting=Spy)).run("t")
+    assert events == [("start", 1), ("end", 1)]
