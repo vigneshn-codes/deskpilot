@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "deskpilot"
-version = "0.4.0"
+version = "0.4.1"
 description = "Open-source AI agent that sees your Mac screen and uses the mouse and keyboard for you. Works with Claude or OpenAI."
 readme = "README.md"
 license = { text = "MIT" }

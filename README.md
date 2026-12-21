@@ -2,8 +2,8 @@
 
 # 🪂 DeskPilot
 
-**An open-source AI agent that sees your Mac screen and uses the mouse and keyboard for you.**
-Bring your own Claude or OpenAI key. Fully local, open source, with safety checks built in.
+**An open-source AI agent that sees your Mac screen and uses the mouse and keyboard for you, and that you can talk to.**
+10 AI providers (Claude, OpenAI, free tiers, or 100% local with Ollama) · voice control · human-in-the-loop safety.
 
 [![CI](https://github.com/vigneshn-codes/deskpilot/actions/workflows/ci.yml/badge.svg)](https://github.com/vigneshn-codes/deskpilot/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
@@ -12,6 +12,7 @@ Bring your own Claude or OpenAI key. Fully local, open source, with safety check
 
 ```bash
 deskpilot "Open Notes and write a packing list for a 3-day trip to Goa"
+deskpilot --voice --loop          # or just talk to it
 ```
 
 </div>
@@ -22,8 +23,16 @@ DeskPilot is a **computer-use agent** for macOS. You give it a task in plain Eng
 it **looks** at a screenshot, **decides** what to do, then **clicks, types, scrolls and presses shortcuts** across any
 app on your Mac. That includes Finder, Notes, Safari, Slack, Excel and System Settings.
 
-It's the open-source, provider-agnostic way to do what tools like OpenAI's Skydive or Claude's computer use do:
-your own key, your own machine, and code you can read.
+It's an open-source, provider-agnostic take on what tools like OpenAI's Skydive or Claude's computer use do:
+your choice of model (including free and fully local ones), your own machine, and code you can read.
+
+### Choosing a provider
+
+| You want... | Use | Cost |
+|---|---|---|
+| The most accurate clicks | `anthropic` or `openai` (native computer-use tools) | Paid API |
+| Free, with a quick setup | `groq` or `gemini` (free API key, request caps) | Free tier |
+| Nothing leaving your Mac | `ollama` with `gemma4:e4b` | Free, local |
 
 ## ✨ Features
 
@@ -39,11 +48,15 @@ your own key, your own machine, and code you can read.
 | 💸 **Token-aware** | Screenshots are downscaled to the recommended ~1280×800. Old screenshots are pruned from Claude's context, and the system prompt is cached. |
 | 🔍 **Zoom** | Claude can zoom into a region at full Retina resolution to read small text. |
 | 🧪 **Dry-run mode** | `--dry-run` lets the model look and plan without touching your mouse or keyboard. Works on Linux too, with a fake desktop. |
-| 🩺 **`deskpilot doctor`** | Checks Screen Recording and Accessibility permissions, packages, API keys and display geometry. |
+| 🧰 **Robust with small models** | Recovers tool calls written as text, repairs broken JSON (`{x: 500}`), nudges models that describe instead of act, and falls back to a JSON mode when a model's native tool calling breaks. |
+| ⏱️ **Never looks frozen** | A live timer shows how long the model has been thinking. Cloud calls time out with a clear message, and rate limits retry automatically. |
+| 🩺 **`deskpilot doctor`** | Checks Screen Recording and Accessibility permissions, packages, API keys, Ollama, display geometry, and (with `--voice`) microphone and speech. |
+| 🔐 **Private by default** | API keys stay in your gitignored `.env`; run logs redact anything that looks like a key or password and are readable only by your user account. |
 
 ## 🚀 Quick start
 
-**Requirements:** macOS 13+ and Python 3.10+, plus **one** of: an Anthropic or OpenAI API key, a free Gemini API key, or [Ollama](https://ollama.com) for a fully local, free setup.
+**Requirements:** macOS 13+ and Python 3.10+, plus **one** of: an Anthropic or OpenAI API key, a free key from
+Groq, Gemini or another free tier below, or [Ollama](https://ollama.com) for a fully local, free setup.
 
 ```bash
 git clone https://github.com/vigneshn-codes/deskpilot.git
@@ -51,9 +64,11 @@ cd deskpilot
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e .
 
-cp .env.example .env        # then add ANTHROPIC_API_KEY or OPENAI_API_KEY
+cp .env.example .env        # then add ONE key, e.g. GROQ_API_KEY=..., and set DESKPILOT_PROVIDER=groq
 deskpilot doctor            # checks permissions and setup
 ```
+
+**Updating:** `git pull && pip install -e .` (re-run `pip install` so new dependencies are installed).
 
 ### Grant two macOS permissions (one time)
 
@@ -187,9 +202,10 @@ Set your usual provider once in `.env` (`DESKPILOT_PROVIDER=groq`) so you don't 
 
 ```mermaid
 flowchart LR
+    V([🎤 Voice, optional]) -. Whisper .-> T
     T([Your task]) --> A
     subgraph Loop[Agent loop]
-      A[Screenshot<br/>downscaled to model space] --> M{LLM<br/>Claude / OpenAI}
+      A[Screenshot<br/>downscaled to model space] --> M{LLM<br/>any of 10 providers}
       M -- tool calls --> P[Provider adapter<br/>→ neutral Actions]
       P --> S{Safety policy}
       S -- risky --> H[Ask human]
@@ -197,7 +213,7 @@ flowchart LR
       H -- approved --> X
       X --> A
     end
-    M -- no more tool calls --> D([Answer + HTML replay])
+    M -- no more tool calls --> D([Answer + HTML replay<br/>spoken in voice mode])
 ```
 
 ```
@@ -235,20 +251,20 @@ Every option can be set in `.env` or overridden with a CLI flag.
 | `DESKPILOT_PROVIDER` | `--provider` | `anthropic` | `anthropic`, `openai`, `ollama`, `gemini`, `groq`, `nvidia`, `mistral`, `cerebras`, `sambanova`, `openrouter` |
 | `DESKPILOT_MODEL` | `--model` | per provider | e.g. `claude-sonnet-5-5`, `gpt-6.2-sol`, `gemma4:e4b`, `gemini-3.8-flash` |
 | `OLLAMA_HOST` | | `http://localhost:11434` | Where Ollama runs |
-| `DESKPILOT_COORDS` | | `norm1000` | Coordinate style for Ollama/Gemini/OpenRouter models: `norm1000` (0-1000 grid) or `pixels` |
+| `DESKPILOT_COORDS` | | `norm1000` | Coordinate style for non-native providers (Ollama and free tiers): `norm1000` (0-1000 grid) or `pixels` |
 | `DESKPILOT_NUM_CTX` | | `16384` | Ollama context window |
 | `DESKPILOT_TIMEOUT` | | `120` (`300` for Ollama) | Seconds to wait for one model answer |
 | `DESKPILOT_MAX_RETRIES` | | `2` | Retries for rate limits / timeouts on cloud APIs |
 | `DESKPILOT_REASONING` | | `none` for Groq's default model | `reasoning_effort` for cloud models: `none`, `low`, `medium`, `high`, or `off` (don't send) |
 | `DESKPILOT_TOOL_MODE` | | `auto` | `auto`, `native` or `json`: how tool calls are exchanged with non-native models |
 | `DESKPILOT_THINK` | | `false` | Let Ollama models "think" first (slower, sometimes smarter) |
-| `DESKPILOT_BASE_URL` | | | Custom OpenAI-compatible endpoint for `gemini` / `openrouter` |
+| `DESKPILOT_BASE_URL` | | | Override the endpoint of a free-tier provider (http/https only) |
 | `DESKPILOT_CONFIRM` | `--confirm` | `risky` | `risky`, `always`, `never` |
 | `DESKPILOT_MAX_STEPS` | `--max-steps` | `40` | Max model turns per task |
 | `DESKPILOT_CLAUDE_TOOL` | | `computer_toolset_20260801` | Use `computer_20251124` for older Claude models |
 | `DESKPILOT_OPENAI_REASONING` | | *(model default)* | `low`, `medium`, `high` |
 | `DESKPILOT_MAX_WIDTH` / `_HEIGHT` | | `1280`×`800` (`1024`×`640` for Ollama) | Screenshot size sent to the model |
-| `DESKPILOT_KEEP_IMAGES` | | `3` (`1` for Ollama/Gemini/OpenRouter) | Screenshots kept in context |
+| `DESKPILOT_KEEP_IMAGES` | | `3` (`1` for Ollama and free tiers) | Screenshots kept in context |
 | `DESKPILOT_SCROLL_MULTIPLIER` | | `3` | Wheel lines per scroll click |
 | `DESKPILOT_STT` | | `groq` | Speech-to-text for `--voice`: `groq` or `local` |
 | `DESKPILOT_STT_MODEL` | | `whisper-large-v3-turbo` | e.g. `whisper-large-v3` for better multilingual accuracy |
@@ -269,7 +285,12 @@ DeskPilot acts on **your real computer with your signed-in accounts**, so it's b
 - **Approval before irreversible steps.** Sending, buying, deleting, posting or changing settings goes through `ask_user`.
 - **Deterministic guardrails** that don't rely on the model: risky hotkeys and dangerous shell text always need your "yes".
 - **Kill switch:** mouse into a corner, or Ctrl+C.
-- **Audit trail:** every run records what the model saw and did.
+- **Audit trail:** every run records what the model saw and did, in `runs/` folders only your user account can read.
+  Anything that looks like an API key, token or password is redacted from logs and replays.
+- **Keys stay local.** Keys live only in `.env`, which is gitignored, and are sent only to the provider you chose.
+  Model endpoints must be `http://` or `https://` URLs.
+- **Free tiers and Groq speech-to-text** send screenshots or audio to that provider. Use `ollama` and
+  `DESKPILOT_STT=local` when nothing may leave your Mac.
 
 For unattended runs with `--confirm never`, use a **separate macOS user account or a VM**. See [SECURITY.md](SECURITY.md).
 
@@ -277,15 +298,17 @@ For unattended runs with `--confirm never`, use a **separate macOS user account 
 
 ```bash
 pip install -e ".[dev]"
-pytest          # 40+ tests; runs on Linux and macOS, no API key needed
+pytest          # 100+ tests; runs on Linux and macOS, no API key, microphone or GPU needed
 ruff check .
 ```
 
-The provider tests run the **real Anthropic and OpenAI SDKs** against a mocked HTTP transport. They check the
-exact request JSON and parse real response shapes, so protocol changes show up in CI.
+The provider tests run the **real Anthropic and OpenAI SDKs** against a mocked HTTP transport, and the Ollama tests
+run against a local HTTP server that speaks Ollama's API. They check the exact request JSON and parse real response
+shapes, so protocol changes show up in CI. Voice tests use fake microphones and speakers.
 
 ## 🗺️ Roadmap
 
+- [x] Claude and OpenAI native computer use
 - [ ] Multi-monitor support
 - [ ] Windows and Linux desktop backends
 - [x] Voice mode (push-to-talk, spoken answers and approvals)
@@ -293,7 +316,7 @@ exact request JSON and parse real response shapes, so protocol changes show up i
 - [ ] Menu-bar app with a global hotkey and live overlay of the agent's cursor
 - [ ] Accessibility-tree hints (AXUIElement) alongside screenshots for more precise clicks
 - [ ] Reusable "skills" (saved task recipes)
-- [ ] Local models via OpenAI-compatible endpoints
+- [x] Local models (Ollama) and free-tier cloud providers
 
 Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 

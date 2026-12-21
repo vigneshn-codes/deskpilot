@@ -95,3 +95,42 @@ def test_policy_modes():
     assert not SafetyPolicy(ConfirmMode.ALWAYS).check(shot).needs_confirmation
     quit_app = Action(Kind.KEY, keys=["command", "q"])
     assert not SafetyPolicy(ConfirmMode.NEVER).check(quit_app).needs_confirmation
+
+
+def test_recorder_redacts_secrets_and_is_private(tmp_path):
+    import json
+    import os
+    import stat
+
+    from deskpilot.recorder import Recorder, redact
+
+    # Fake key shapes are built at runtime so secret scanners never see a key-like literal in the repo.
+    fake_anthropic = "sk-" + "ant-" + "x" * 24
+    fake_groq = "gsk" + "_" + "y" * 24
+    fake_google = "AI" + "za" + "z" * 35
+    fake_nvidia = "nv" + "api-" + "w" * 24
+    assert redact(f"key {fake_anthropic} and {fake_groq}") == "key [redacted] and [redacted]"
+    assert redact({"a": ["password: " + "q" * 8]}) == {"a": ["[redacted]"]}
+    r = Recorder(tmp_path / "runs")
+    r.start(f"use {fake_google}", {})
+    r.log("human", prompt="Paste key", answer=fake_nvidia)
+    report = r.finish(success=True)
+    raw = (r.dir / "events.jsonl").read_text() + report.read_text()
+    assert fake_google not in raw and fake_nvidia not in raw and "[redacted]" in raw
+    assert json.loads((r.dir / "events.jsonl").read_text().splitlines()[0])["kind"] == "start"
+    if os.name == "posix":
+        assert stat.S_IMODE(os.stat(r.dir).st_mode) == 0o700
+
+
+def test_endpoint_scheme_is_restricted():
+    import pytest
+
+    from deskpilot.desktop.scaling import ScreenGeometry
+    from deskpilot.providers.chat_provider import ChatToolProvider, check_ollama
+
+    g = ScreenGeometry.build((100, 100), (100, 100))
+    for bad in ("file:///etc/passwd", "ftp://x", "localhost:11434"):
+        with pytest.raises(ValueError, match="http"):
+            ChatToolProvider(g, preset="ollama", base_url=bad)
+        assert check_ollama(bad)[0] is False
+    assert ChatToolProvider(g, preset="ollama", base_url="http://127.0.0.1:11434/").base_url == "http://127.0.0.1:11434"

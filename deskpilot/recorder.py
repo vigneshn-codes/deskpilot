@@ -4,10 +4,37 @@ from __future__ import annotations
 
 import html
 import json
+import os
+import re
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
+
+# API keys / tokens must never end up in run logs, even if a user pastes or dictates one.
+_SECRET_PATTERNS = [
+    re.compile(r"sk-ant-[A-Za-z0-9_-]{10,}"),
+    re.compile(r"sk-(?:proj-)?[A-Za-z0-9_-]{20,}"),
+    re.compile(r"gsk_[A-Za-z0-9]{20,}"),
+    re.compile(r"AIza[0-9A-Za-z_-]{30,}"),
+    re.compile(r"nvapi-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"xox[abpr]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"(?i)\b(api[_-]?key|token|secret|password)\s*[:=]\s*\S+"),
+]
+
+
+def redact(value):
+    if isinstance(value, str):
+        for pat in _SECRET_PATTERNS:
+            value = pat.sub("[redacted]", value)
+        return value
+    if isinstance(value, dict):
+        return {k: redact(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact(v) for v in value]
+    return value
 
 
 class Recorder:
@@ -25,7 +52,14 @@ class Recorder:
         self._shot = 0
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:-3]
         self.dir = self.root / stamp
-        (self.dir / "shots").mkdir(parents=True, exist_ok=True)
+        # Screenshots show your whole screen: keep run folders private to your user account.
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        (self.dir / "shots").mkdir(parents=True, exist_ok=True, mode=0o700)
+        for d in (self.root, self.dir, self.dir / "shots"):
+            try:
+                os.chmod(d, 0o700)
+            except OSError:
+                pass
         self.log("start", task=task, **meta)
 
     def screenshot(self, png: bytes) -> Optional[str]:
@@ -39,7 +73,7 @@ class Recorder:
     def log(self, kind: str, **data: Any) -> None:
         if not self.enabled or self.dir is None:
             return
-        event = {"t": round(time.time(), 3), "kind": kind, **data}
+        event = {"t": round(time.time(), 3), "kind": kind, **redact(data)}
         self.events.append(event)
         with open(self.dir / "events.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")

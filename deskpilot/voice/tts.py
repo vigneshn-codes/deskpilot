@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import shutil
-import subprocess
+import subprocess  # nosec B404 - only runs the fixed `say` binary with an argument list
 import sys
 from typing import Optional
 
@@ -52,7 +52,9 @@ class Speaker:
         if not self.enabled or not text:
             return
         self.stop()
-        self._proc = subprocess.Popen(self.command(text), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # No shell; text comes after "--" so it can never be parsed as a `say` option.
+        self._proc = subprocess.Popen(self.command(text), stdout=subprocess.DEVNULL,  # nosec B603
+                                      stderr=subprocess.DEVNULL)
         if wait:
             self._proc.wait()
 

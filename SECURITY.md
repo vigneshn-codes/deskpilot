@@ -7,8 +7,10 @@ DeskPilot gives a language model control of your mouse and keyboard. Please read
 - **Prompt injection.** A web page, email or document on screen can contain text written to manipulate the
   model. DeskPilot's system prompt tells the model to treat screen text as data, but no model is immune.
 - **Mistakes.** The model can misread the screen and click the wrong thing.
-- **Data exposure.** Screenshots of your screen are sent to the provider you choose (Anthropic or OpenAI) under
-  that provider's data policies. Close windows with sensitive content before a run.
+- **Data exposure.** Screenshots of your screen are sent to the provider you choose under that provider's data
+  policies; free tiers may use them to improve their products. In voice mode with Groq speech-to-text, your
+  recordings go to Groq. Use `--provider ollama` and `DESKPILOT_STT=local` to keep everything on your Mac.
+  Close windows with sensitive content before a run.
 
 ## Built-in protections
 
@@ -17,7 +19,11 @@ DeskPilot gives a language model control of your mouse and keyboard. Please read
    lock) and before typing dangerous shell text (`sudo`, `rm -rf`, `curl | sh`, force-push, disk erase).
 3. Provider safety checks (OpenAI `pending_safety_checks`) are shown to you and only acknowledged if you approve.
 4. The fail-safe: move the mouse into any screen corner to stop immediately. Ctrl+C also stops the run.
-5. Run recordings (`runs/<timestamp>/`) for auditing.
+5. Run recordings (`runs/<timestamp>/`) for auditing. Folders are created with `0700` permissions (only your user
+   account can read them), and anything that looks like an API key, token or `password: ...` is redacted from
+   `events.jsonl` and `report.html`.
+6. API keys are read only from environment variables / `.env` (gitignored) and are never logged.
+7. Model endpoints (`OLLAMA_HOST`, `DESKPILOT_BASE_URL`) must be `http://` or `https://` URLs.
 
 ## Recommendations
 

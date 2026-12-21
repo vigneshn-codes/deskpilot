@@ -59,6 +59,16 @@ PRESETS: dict[str, dict[str, Any]] = {
 TOOL_MODES = ("auto", "native", "json")
 
 
+def safe_http_url(url: str) -> str:
+    """Only allow http(s) URLs for model endpoints (blocks file://, ftp:// and other urllib schemes)."""
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url or "")
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"endpoint must be an http:// or https:// URL, got {url!r}")
+    return url.rstrip("/")
+
+
 class ToolCallFormatError(RuntimeError):
     """The server could not parse the model's tool call (e.g. Ollama HTTP 500 on bad JSON)."""
 
@@ -173,7 +183,7 @@ class ChatToolProvider(Provider):
         self.name = preset
         self.backend = cfg["backend"]
         self.model = model or cfg["model"]
-        self.base_url = (base_url or cfg["base_url"]).rstrip("/")
+        self.base_url = safe_http_url(base_url or cfg["base_url"])
         self.geometry = geometry
         self.coords = coords
         self.keep_images = max(1, keep_images)
@@ -492,7 +502,7 @@ class ChatToolProvider(Provider):
         req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
                                      headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:  # nosec B310 - http(s) only, see safe_http_url
                 return json.loads(r.read().decode())
         except urllib.error.HTTPError as exc:
             body = exc.read().decode(errors="replace")[:500]
@@ -578,7 +588,8 @@ def check_ollama(base_url: str = "http://localhost:11434", model: str = "gemma4:
                  timeout: float = 5.0) -> tuple[bool, str]:
     """Used by `deskpilot doctor`: is Ollama running and is the model pulled?"""
     try:
-        with urllib.request.urlopen(f"{base_url.rstrip('/')}/api/tags", timeout=timeout) as r:
+        base_url = safe_http_url(base_url)
+        with urllib.request.urlopen(f"{base_url}/api/tags", timeout=timeout) as r:  # nosec B310 - scheme checked
             tags = json.loads(r.read().decode())
     except Exception as exc:
         return False, f"not reachable at {base_url} ({exc}) - open the Ollama app or run: ollama serve"
